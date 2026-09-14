@@ -8,7 +8,8 @@ TMP_DIR="$(mktemp -d)"
 TEST_PID=""
 GUARD_PID=""
 
-# shellcheck disable=SC2317 -- cleanup is invoked indirectly by trap
+# cleanup is invoked indirectly by trap.
+# shellcheck disable=SC2317
 cleanup() {
     if [[ -n "$TEST_PID" ]]; then
         kill "$TEST_PID" 2>/dev/null || true
