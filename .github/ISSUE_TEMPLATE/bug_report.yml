@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a reproducible proc-guard problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove credentials, private hostnames, customer data, and other sensitive information before submitting logs.
+  - type: input
+    id: version
+    attributes:
+      label: proc-guard version
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: ubuntu
+    attributes:
+      label: Ubuntu / kernel version
+      placeholder: "Ubuntu 24.04, kernel ..."
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration
+      description: Paste only relevant non-sensitive settings.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      render: text
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true

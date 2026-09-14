@@ -1,0 +1,34 @@
+[Unit]
+Description=Process CPU and Memory Resource Guard
+After=local-fs.target
+Wants=local-fs.target
+ConditionPathExists=/usr/local/sbin/proc-guard
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStartPre=/usr/bin/touch /var/log/proc-guard.log
+ExecStartPre=/usr/bin/chown root:root /var/log/proc-guard.log
+ExecStartPre=/usr/bin/chmod 0640 /var/log/proc-guard.log
+ExecStart=/usr/local/sbin/proc-guard
+Restart=on-failure
+RestartSec=3
+Nice=10
+OOMScoreAdjust=-900
+StandardOutput=journal
+StandardError=journal
+
+# Basic hardening while retaining access to /proc and permission to signal
+# processes owned by other users.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/run /var/log
+
+[Install]
+WantedBy=multi-user.target

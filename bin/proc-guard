@@ -1,0 +1,708 @@
+#!/usr/bin/env bash
+#
+# proc-guard - CPU/RAM pressure guard for Ubuntu 24.04+
+#
+# Purpose:
+#   1) Normal rule: act only when one process has BOTH high CPU and high RAM
+#      for several consecutive samples.
+#   2) Emergency RAM rule: if the whole VM is close to OOM, CPU no longer
+#      matters; act on the largest non-protected RAM consumer.
+#   3) Protect core OS/SSH/network/container-runtime processes.
+#   4) Detect Docker/container IDs in logs when possible.
+#
+# Recommended deployment:
+#   /usr/local/sbin/proc-guard
+# Config:
+#   /etc/proc-guard.conf
+#
+# Start with DRY_RUN=true. Review /var/log/proc-guard.log before enabling
+# real actions.
+
+set -uo pipefail
+
+export LC_ALL=C
+
+VERSION="1.0.0"
+CONFIG_FILE="${PROC_GUARD_CONFIG:-/etc/proc-guard.conf}"
+LOCK_FILE="${PROC_GUARD_LOCK:-/run/proc-guard.lock}"
+LOG_FILE="${PROC_GUARD_LOG:-/var/log/proc-guard.log}"
+LOG_TAG="proc-guard"
+CHECK_CONFIG=false
+
+usage() {
+    cat <<'USAGE'
+Usage: proc-guard [OPTIONS]
+
+Options:
+  -c, --config PATH    Use an alternate configuration file.
+      --check-config   Validate configuration and exit.
+      --version        Print version and exit.
+  -h, --help           Show this help and exit.
+
+Environment overrides:
+  PROC_GUARD_CONFIG    Configuration file path.
+  PROC_GUARD_LOCK      Lock file path.
+  PROC_GUARD_LOG       Log file path.
+USAGE
+}
+
+
+# -----------------------------------------------------------------------------
+# Defaults - may be overridden by /etc/proc-guard.conf
+# -----------------------------------------------------------------------------
+
+# Normal rule: BOTH CPU and RAM must exceed these thresholds.
+# CPU follows top-style semantics: 100% ~= one fully busy CPU core.
+CPU_LIMIT_PCT=150
+MEM_LIMIT_PCT=15
+
+# Optional absolute RSS requirement for the normal rule.
+# 0 disables it. If non-zero, RAM is considered high when either the percentage
+# threshold OR this absolute RSS threshold is reached.
+RSS_LIMIT_MB=0
+
+# Sampling / persistence.
+SAMPLE_INTERVAL=5
+CONSECUTIVE_LIMIT=4
+MIN_AGE_SECONDS=60
+
+# Normal action: terminate | kill | stop
+ACTION="terminate"
+GRACE_SECONDS=5
+
+# Emergency low-memory protection.
+# When MemAvailable falls to/below this percentage of total RAM for
+# EMERGENCY_CONSECUTIVE samples, the largest eligible process is acted on.
+EMERGENCY_MEM_AVAILABLE_PCT=7
+EMERGENCY_CONSECUTIVE=2
+EMERGENCY_PROCESS_RSS_MB=512
+EMERGENCY_ACTION="terminate"
+EMERGENCY_GRACE_SECONDS=2
+
+# After a real or dry-run action, do not perform another action for this many
+# seconds. This avoids rapid kill loops / restart storms.
+ACTION_COOLDOWN_SECONDS=30
+
+# Start safely. Set false only after reviewing logs.
+DRY_RUN=true
+
+# Core processes that proc-guard must never touch.
+# Keep application workloads (ClickHouse, Java, Node, PHP, Python, etc.) OUT of
+# this list if you want proc-guard to be able to stop them.
+EXEMPT_COMM_REGEX='^(systemd|systemd-journald|systemd-udevd|systemd-logind|systemd-resolved|systemd-networkd|NetworkManager|dbus-daemon|sshd|cron|rsyslogd|dockerd|containerd|containerd-shim|runc)$'
+
+# -----------------------------------------------------------------------------
+# Command-line options
+# -----------------------------------------------------------------------------
+
+while (( $# > 0 )); do
+    case "$1" in
+        -c|--config)
+            if (( $# < 2 )); then
+                echo "Missing path after $1" >&2
+                exit 2
+            fi
+            CONFIG_FILE="$2"
+            shift 2
+            ;;
+        --check-config)
+            CHECK_CONFIG=true
+            shift
+            ;;
+        --version)
+            echo "proc-guard $VERSION"
+            exit 0
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+# -----------------------------------------------------------------------------
+# Load local config
+# -----------------------------------------------------------------------------
+
+if [[ -r "$CONFIG_FILE" ]]; then
+    # Root-owned config is intentionally sourced so regex/string values remain
+    # easy to manage. Protect it with root ownership and mode 0640 or stricter.
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+fi
+
+# -----------------------------------------------------------------------------
+# Validation
+# -----------------------------------------------------------------------------
+
+is_uint() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+validate_uint() {
+    local name="$1"
+    local value="$2"
+    if ! is_uint "$value"; then
+        printf 'Invalid %s=%q; expected unsigned integer.\n' "$name" "$value" >&2
+        exit 1
+    fi
+}
+
+validate_uint CPU_LIMIT_PCT "$CPU_LIMIT_PCT"
+validate_uint MEM_LIMIT_PCT "$MEM_LIMIT_PCT"
+validate_uint RSS_LIMIT_MB "$RSS_LIMIT_MB"
+validate_uint SAMPLE_INTERVAL "$SAMPLE_INTERVAL"
+validate_uint CONSECUTIVE_LIMIT "$CONSECUTIVE_LIMIT"
+validate_uint MIN_AGE_SECONDS "$MIN_AGE_SECONDS"
+validate_uint GRACE_SECONDS "$GRACE_SECONDS"
+validate_uint EMERGENCY_MEM_AVAILABLE_PCT "$EMERGENCY_MEM_AVAILABLE_PCT"
+validate_uint EMERGENCY_CONSECUTIVE "$EMERGENCY_CONSECUTIVE"
+validate_uint EMERGENCY_PROCESS_RSS_MB "$EMERGENCY_PROCESS_RSS_MB"
+validate_uint EMERGENCY_GRACE_SECONDS "$EMERGENCY_GRACE_SECONDS"
+validate_uint ACTION_COOLDOWN_SECONDS "$ACTION_COOLDOWN_SECONDS"
+
+if (( SAMPLE_INTERVAL < 1 )); then
+    echo "SAMPLE_INTERVAL must be >= 1." >&2
+    exit 1
+fi
+if (( CONSECUTIVE_LIMIT < 1 )); then
+    echo "CONSECUTIVE_LIMIT must be >= 1." >&2
+    exit 1
+fi
+if (( EMERGENCY_CONSECUTIVE < 1 )); then
+    echo "EMERGENCY_CONSECUTIVE must be >= 1." >&2
+    exit 1
+fi
+if (( MEM_LIMIT_PCT > 100 )); then
+    echo "MEM_LIMIT_PCT must be 0..100." >&2
+    exit 1
+fi
+if (( EMERGENCY_MEM_AVAILABLE_PCT > 100 )); then
+    echo "EMERGENCY_MEM_AVAILABLE_PCT must be 0..100." >&2
+    exit 1
+fi
+
+case "$ACTION" in
+    terminate|kill|stop) ;;
+    *) echo "ACTION must be terminate, kill, or stop." >&2; exit 1 ;;
+esac
+
+case "$EMERGENCY_ACTION" in
+    terminate|kill|stop) ;;
+    *) echo "EMERGENCY_ACTION must be terminate, kill, or stop." >&2; exit 1 ;;
+esac
+
+case "$DRY_RUN" in
+    true|false) ;;
+    *) echo "DRY_RUN must be true or false." >&2; exit 1 ;;
+esac
+
+# Validate the exemption regex. Bash returns status 2 for an invalid regex.
+[[ "" =~ $EXEMPT_COMM_REGEX ]]
+regex_rc=$?
+if (( regex_rc == 2 )); then
+    echo "EXEMPT_COMM_REGEX is not a valid Bash regular expression." >&2
+    exit 1
+fi
+
+if [[ "$CHECK_CONFIG" == "true" ]]; then
+    echo "Configuration OK: $CONFIG_FILE"
+    exit 0
+fi
+
+# -----------------------------------------------------------------------------
+# Single-instance lock
+# -----------------------------------------------------------------------------
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "Another proc-guard instance is already running." >&2
+    exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Host constants
+# -----------------------------------------------------------------------------
+
+NCPU="$(nproc)"
+CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+
+read_meminfo_value() {
+    local wanted="$1"
+    awk -v key="$wanted" '$1 == key ":" { print $2; exit }' /proc/meminfo
+}
+
+MEM_TOTAL_KB="$(read_meminfo_value MemTotal)"
+if ! is_uint "$MEM_TOTAL_KB" || (( MEM_TOTAL_KB <= 0 )); then
+    echo "Unable to determine MemTotal from /proc/meminfo." >&2
+    exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+
+log_msg() {
+    local level="$1"
+    shift
+    local msg="$*"
+    local ts
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+
+    # Dedicated file remains useful even if journald is unhealthy.
+    printf '%s [%s] %s\n' "$ts" "$level" "$msg" >> "$LOG_FILE" 2>/dev/null || true
+
+    # Also emit to stderr so systemd/console can capture it.
+    printf '%s [%s] %s\n' "$ts" "$level" "$msg" >&2
+
+    # Best-effort syslog/journal logging; never let logger failure stop guard.
+    if command -v logger >/dev/null 2>&1; then
+        logger --tag "$LOG_TAG" --priority "daemon.${level}" -- "$msg" 2>/dev/null || true
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# CPU helpers
+# -----------------------------------------------------------------------------
+
+read_total_cpu_ticks() {
+    local cpu user nice system idle iowait irq softirq steal
+    read -r cpu user nice system idle iowait irq softirq steal _ < /proc/stat || return 1
+    [[ "$cpu" == "cpu" ]] || return 1
+    printf '%s\n' "$((user + nice + system + idle + iowait + irq + softirq + steal))"
+}
+
+# -----------------------------------------------------------------------------
+# Process readers
+# -----------------------------------------------------------------------------
+
+PROC_TICKS=0
+PROC_START=0
+PROC_STATE=""
+PROC_UID=0
+PROC_RSS_KB=0
+PROC_COMM=""
+
+read_process_data() {
+    local pid="$1"
+    local stat_file="/proc/${pid}/stat"
+    local status_file="/proc/${pid}/status"
+    local comm_file="/proc/${pid}/comm"
+    local stat_line rest key a
+    local -a fields=()
+
+    PROC_TICKS=0
+    PROC_START=0
+    PROC_STATE=""
+    PROC_UID=0
+    PROC_RSS_KB=0
+    PROC_COMM=""
+
+    [[ -r "$stat_file" && -r "$status_file" ]] || return 1
+
+    # Skip kernel threads. Normal userspace processes have /proc/PID/exe.
+    [[ -L "/proc/${pid}/exe" ]] || return 1
+
+    stat_line="$(<"$stat_file")" || return 1
+
+    # /proc/PID/stat field 2 is '(comm)' and may contain spaces/parentheses.
+    # Strip through the final ') ' and parse fields 3 onward.
+    rest="${stat_line##*) }"
+    read -r -a fields <<< "$rest"
+    (( ${#fields[@]} >= 20 )) || return 1
+
+    PROC_STATE="${fields[0]}"                    # field 3
+    PROC_TICKS=$((fields[11] + fields[12]))      # fields 14 + 15
+    PROC_START="${fields[19]}"                  # field 22
+
+    case "$PROC_STATE" in
+        Z|X|x) return 1 ;;
+    esac
+
+    while read -r key a _; do
+        case "$key" in
+            Uid:)   PROC_UID="$a" ;;
+            VmRSS:) PROC_RSS_KB="$a" ;;
+        esac
+    done < "$status_file"
+
+    if [[ -r "$comm_file" ]]; then
+        PROC_COMM="$(<"$comm_file")"
+        PROC_COMM="${PROC_COMM//$'\n'/ }"
+        PROC_COMM="${PROC_COMM//$'\r'/ }"
+    else
+        PROC_COMM="unknown"
+    fi
+
+    is_uint "$PROC_TICKS" || return 1
+    is_uint "$PROC_START" || return 1
+    is_uint "$PROC_UID" || PROC_UID=0
+    is_uint "$PROC_RSS_KB" || PROC_RSS_KB=0
+
+    return 0
+}
+
+process_is_same() {
+    local pid="$1"
+    local expected_start="$2"
+    read_process_data "$pid" || return 1
+    [[ "$PROC_START" == "$expected_start" ]]
+}
+
+is_exempt_process() {
+    local pid="$1"
+    local comm="$2"
+
+    # Always protect init, this guard, and its parent.
+    if (( pid == 1 || pid == $$ || pid == PPID )); then
+        return 0
+    fi
+
+    if [[ -n "$EXEMPT_COMM_REGEX" && "$comm" =~ $EXEMPT_COMM_REGEX ]]; then
+        return 0
+    fi
+
+    return 1
+}
+
+format_pct_x100() {
+    local value="$1"
+    printf '%d.%02d' "$((value / 100))" "$((value % 100))"
+}
+
+# -----------------------------------------------------------------------------
+# Container identification (best effort, only used during action/logging)
+# -----------------------------------------------------------------------------
+
+get_container_info() {
+    local pid="$1"
+    local cgroup_file="/proc/${pid}/cgroup"
+    local content="" id="" name=""
+
+    [[ -r "$cgroup_file" ]] || { printf 'host'; return; }
+    content="$(<"$cgroup_file")"
+
+    # Docker/containerd IDs are typically 64 hex characters somewhere in the
+    # cgroup path (including docker-<id>.scope on systemd cgroups).
+    if [[ "$content" =~ ([0-9a-f]{64}) ]]; then
+        id="${BASH_REMATCH[1]}"
+        if command -v docker >/dev/null 2>&1; then
+            name="$(docker inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##' | head -n1)"
+        fi
+        if [[ -n "$name" ]]; then
+            printf 'docker:%s(%s)' "$name" "${id:0:12}"
+        else
+            printf 'container:%s' "${id:0:12}"
+        fi
+        return
+    fi
+
+    printf 'host'
+}
+
+# -----------------------------------------------------------------------------
+# Action handling
+# -----------------------------------------------------------------------------
+
+LAST_ACTION_EPOCH=0
+
+cooldown_active() {
+    local now="$1"
+    (( LAST_ACTION_EPOCH > 0 && now - LAST_ACTION_EPOCH < ACTION_COOLDOWN_SECONDS ))
+}
+
+take_action() {
+    local reason="$1"
+    local mode="$2"
+    local grace="$3"
+    local pid="$4"
+    local expected_start="$5"
+    local comm="$6"
+    local uid="$7"
+    local cpu_x100="$8"
+    local mem_x100="$9"
+    local rss_mb="${10}"
+
+    local now cpu_display mem_display container_info waited
+    now="$(date +%s)"
+
+    if cooldown_active "$now"; then
+        log_msg notice "Cooldown active; skipping candidate pid=$pid comm=$comm reason=$reason"
+        return 1
+    fi
+
+    if ! process_is_same "$pid" "$expected_start"; then
+        log_msg warning "PID changed/exited before action; skipping pid=$pid reason=$reason"
+        return 1
+    fi
+
+    # Re-check exemption after refreshing process data.
+    if is_exempt_process "$pid" "$PROC_COMM"; then
+        log_msg warning "Candidate became/proved exempt; skipping pid=$pid comm=$PROC_COMM reason=$reason"
+        return 1
+    fi
+
+    cpu_display="$(format_pct_x100 "$cpu_x100")"
+    mem_display="$(format_pct_x100 "$mem_x100")"
+    container_info="$(get_container_info "$pid")"
+
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_msg warning "DRY-RUN reason=$reason action=$mode pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB"
+        LAST_ACTION_EPOCH="$now"
+        return 0
+    fi
+
+    case "$mode" in
+        stop)
+            log_msg warning "ACTION reason=$reason signal=SIGSTOP pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB"
+            if kill -STOP "$pid" 2>/dev/null; then
+                LAST_ACTION_EPOCH="$now"
+                return 0
+            fi
+            log_msg err "Failed to SIGSTOP pid=$pid"
+            return 1
+            ;;
+
+        kill)
+            log_msg warning "ACTION reason=$reason signal=SIGKILL pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB"
+            if kill -KILL "$pid" 2>/dev/null; then
+                LAST_ACTION_EPOCH="$now"
+                return 0
+            fi
+            log_msg err "Failed to SIGKILL pid=$pid"
+            return 1
+            ;;
+
+        terminate)
+            log_msg warning "ACTION reason=$reason signal=SIGTERM pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB grace=${grace}s"
+
+            if ! kill -TERM "$pid" 2>/dev/null; then
+                log_msg err "Failed to SIGTERM pid=$pid"
+                return 1
+            fi
+
+            LAST_ACTION_EPOCH="$now"
+            waited=0
+            while (( waited < grace )); do
+                sleep 1
+                ((waited += 1))
+
+                if ! kill -0 "$pid" 2>/dev/null; then
+                    log_msg notice "Process exited after SIGTERM pid=$pid comm=$comm reason=$reason"
+                    return 0
+                fi
+
+                if ! process_is_same "$pid" "$expected_start"; then
+                    log_msg notice "Original process exited / PID reused; SIGKILL cancelled pid=$pid"
+                    return 0
+                fi
+            done
+
+            if process_is_same "$pid" "$expected_start"; then
+                log_msg warning "Escalating to SIGKILL pid=$pid comm=$comm reason=$reason"
+                kill -KILL "$pid" 2>/dev/null || log_msg err "Failed to SIGKILL pid=$pid"
+            fi
+            return 0
+            ;;
+    esac
+}
+
+# -----------------------------------------------------------------------------
+# State
+# -----------------------------------------------------------------------------
+
+declare -A PREV_PROC_TICKS
+declare -A PREV_START_TICKS
+declare -A STRIKES
+
+EMERGENCY_STRIKES=0
+
+initial_total="$(read_total_cpu_ticks)" || {
+    echo "Unable to read /proc/stat." >&2
+    exit 1
+}
+
+for proc_dir in /proc/[0-9]*; do
+    pid="${proc_dir##*/}"
+    read_process_data "$pid" || continue
+    PREV_PROC_TICKS["$pid"]="$PROC_TICKS"
+    PREV_START_TICKS["$pid"]="$PROC_START"
+    STRIKES["$pid"]=0
+done
+
+PREV_TOTAL="$initial_total"
+
+log_msg notice "Started version=${VERSION} cpu_limit=${CPU_LIMIT_PCT}% mem_limit=${MEM_LIMIT_PCT}% rss_limit=${RSS_LIMIT_MB}MB interval=${SAMPLE_INTERVAL}s consecutive=${CONSECUTIVE_LIMIT} emergency_mem_available<=${EMERGENCY_MEM_AVAILABLE_PCT}% emergency_consecutive=${EMERGENCY_CONSECUTIVE} emergency_min_rss=${EMERGENCY_PROCESS_RSS_MB}MB action=$ACTION emergency_action=$EMERGENCY_ACTION dry_run=$DRY_RUN"
+
+# -----------------------------------------------------------------------------
+# Main loop
+# -----------------------------------------------------------------------------
+
+while true; do
+    sleep "$SAMPLE_INTERVAL"
+
+    CURRENT_TOTAL="$(read_total_cpu_ticks)" || {
+        log_msg err "Unable to read total CPU statistics."
+        continue
+    }
+
+    TOTAL_DELTA=$((CURRENT_TOTAL - PREV_TOTAL))
+    PREV_TOTAL="$CURRENT_TOTAL"
+    (( TOTAL_DELTA > 0 )) || continue
+
+    MEM_AVAILABLE_KB="$(read_meminfo_value MemAvailable)"
+    if ! is_uint "$MEM_AVAILABLE_KB"; then
+        log_msg err "Unable to read MemAvailable from /proc/meminfo."
+        continue
+    fi
+
+    MEM_AVAILABLE_X100=$((MEM_AVAILABLE_KB * 10000 / MEM_TOTAL_KB))
+    MEM_AVAILABLE_PCT_INT=$((MEM_AVAILABLE_KB * 100 / MEM_TOTAL_KB))
+
+    if (( EMERGENCY_MEM_AVAILABLE_PCT > 0 && MEM_AVAILABLE_PCT_INT <= EMERGENCY_MEM_AVAILABLE_PCT )); then
+        ((EMERGENCY_STRIKES += 1))
+    else
+        EMERGENCY_STRIKES=0
+    fi
+
+    UPTIME_RAW="$(< /proc/uptime)"
+    UPTIME_SECONDS="${UPTIME_RAW%%.*}"
+
+    declare -A CURRENT_PIDS=()
+
+    # Largest eligible process in this sample. Used only by emergency rule.
+    EMERG_PID=0
+    EMERG_START=0
+    EMERG_COMM=""
+    EMERG_UID=0
+    EMERG_CPU_X100=0
+    EMERG_MEM_X100=0
+    EMERG_RSS_MB=0
+
+    ACTION_TAKEN=false
+
+    for proc_dir in /proc/[0-9]*; do
+        pid="${proc_dir##*/}"
+        CURRENT_PIDS["$pid"]=1
+
+        read_process_data "$pid" || continue
+
+        current_ticks="$PROC_TICKS"
+        current_start="$PROC_START"
+        current_uid="$PROC_UID"
+        current_rss_kb="$PROC_RSS_KB"
+        current_comm="$PROC_COMM"
+
+        if is_exempt_process "$pid" "$current_comm"; then
+            STRIKES["$pid"]=0
+            PREV_PROC_TICKS["$pid"]="$current_ticks"
+            PREV_START_TICKS["$pid"]="$current_start"
+            continue
+        fi
+
+        # New PID or PID reuse: establish baseline first.
+        if [[ ! -v PREV_PROC_TICKS["$pid"] ]] ||
+           [[ ! -v PREV_START_TICKS["$pid"] ]] ||
+           [[ "${PREV_START_TICKS[$pid]}" != "$current_start" ]]; then
+            PREV_PROC_TICKS["$pid"]="$current_ticks"
+            PREV_START_TICKS["$pid"]="$current_start"
+            STRIKES["$pid"]=0
+            continue
+        fi
+
+        previous_ticks="${PREV_PROC_TICKS[$pid]}"
+        process_delta=$((current_ticks - previous_ticks))
+
+        PREV_PROC_TICKS["$pid"]="$current_ticks"
+        PREV_START_TICKS["$pid"]="$current_start"
+
+        if (( process_delta < 0 )); then
+            STRIKES["$pid"]=0
+            continue
+        fi
+
+        # top-style process CPU percentage, scaled by 100.
+        CPU_X100=$((process_delta * NCPU * 10000 / TOTAL_DELTA))
+        MEM_X100=$((current_rss_kb * 10000 / MEM_TOTAL_KB))
+        RSS_MB=$((current_rss_kb / 1024))
+
+        PROCESS_AGE=$((UPTIME_SECONDS - current_start / CLK_TCK))
+        if (( PROCESS_AGE < MIN_AGE_SECONDS )); then
+            STRIKES["$pid"]=0
+            continue
+        fi
+
+        # Track largest eligible RAM consumer for emergency pressure handling.
+        if (( RSS_MB >= EMERGENCY_PROCESS_RSS_MB && RSS_MB > EMERG_RSS_MB )); then
+            EMERG_PID="$pid"
+            EMERG_START="$current_start"
+            EMERG_COMM="$current_comm"
+            EMERG_UID="$current_uid"
+            EMERG_CPU_X100="$CPU_X100"
+            EMERG_MEM_X100="$MEM_X100"
+            EMERG_RSS_MB="$RSS_MB"
+        fi
+
+        # Normal rule: BOTH CPU and memory high for consecutive samples.
+        CPU_HIGH=false
+        MEM_HIGH=false
+
+        if (( CPU_X100 >= CPU_LIMIT_PCT * 100 )); then
+            CPU_HIGH=true
+        fi
+
+        if (( MEM_X100 >= MEM_LIMIT_PCT * 100 )); then
+            MEM_HIGH=true
+        fi
+
+        if (( RSS_LIMIT_MB > 0 && RSS_MB >= RSS_LIMIT_MB )); then
+            MEM_HIGH=true
+        fi
+
+        if [[ "$CPU_HIGH" == "true" && "$MEM_HIGH" == "true" ]]; then
+            strikes="${STRIKES[$pid]:-0}"
+            ((strikes += 1))
+            STRIKES["$pid"]="$strikes"
+
+            log_msg warning "Normal violation ${strikes}/${CONSECUTIVE_LIMIT} pid=$pid uid=$current_uid comm=$current_comm cpu=$(format_pct_x100 "$CPU_X100")% mem=$(format_pct_x100 "$MEM_X100")% rss=${RSS_MB}MB age=${PROCESS_AGE}s"
+
+            if (( strikes >= CONSECUTIVE_LIMIT )); then
+                if take_action "cpu+ram" "$ACTION" "$GRACE_SECONDS" "$pid" "$current_start" "$current_comm" "$current_uid" "$CPU_X100" "$MEM_X100" "$RSS_MB"; then
+                    ACTION_TAKEN=true
+                fi
+                STRIKES["$pid"]=0
+            fi
+        else
+            STRIKES["$pid"]=0
+        fi
+    done
+
+    # Emergency rule: whole VM is close to OOM. CPU does not matter here.
+    # Act on one largest eligible memory consumer, then cooldown.
+    if [[ "$ACTION_TAKEN" == "false" ]] &&
+       (( EMERGENCY_STRIKES >= EMERGENCY_CONSECUTIVE )) &&
+       (( EMERG_PID > 0 )); then
+
+        log_msg warning "SYSTEM MEMORY PRESSURE strikes=${EMERGENCY_STRIKES}/${EMERGENCY_CONSECUTIVE} MemAvailable=$(format_pct_x100 "$MEM_AVAILABLE_X100")% candidate_pid=$EMERG_PID candidate_comm=$EMERG_COMM candidate_rss=${EMERG_RSS_MB}MB"
+
+        if take_action "low-memory" "$EMERGENCY_ACTION" "$EMERGENCY_GRACE_SECONDS" "$EMERG_PID" "$EMERG_START" "$EMERG_COMM" "$EMERG_UID" "$EMERG_CPU_X100" "$EMERG_MEM_X100" "$EMERG_RSS_MB"; then
+            ACTION_TAKEN=true
+            EMERGENCY_STRIKES=0
+        fi
+    fi
+
+    # Clean stale state for exited PIDs.
+    for old_pid in "${!PREV_PROC_TICKS[@]}"; do
+        if [[ ! -v CURRENT_PIDS["$old_pid"] ]]; then
+            unset 'PREV_PROC_TICKS[$old_pid]'
+            unset 'PREV_START_TICKS[$old_pid]'
+            unset 'STRIKES[$old_pid]'
+        fi
+    done
+
+done

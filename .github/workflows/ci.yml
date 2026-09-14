@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Bash syntax
+        run: |
+          bash -n bin/proc-guard
+          bash -n scripts/install.sh
+          bash -n scripts/uninstall.sh
+          bash -n scripts/smoke-test.sh
+
+      - name: ShellCheck
+        run: shellcheck bin/proc-guard scripts/*.sh
+
+      - name: Config validation
+        run: PROC_GUARD_CONFIG="$PWD/config/proc-guard.conf" ./bin/proc-guard --check-config
+
+      - name: Dry-run smoke test
+        run: ./scripts/smoke-test.sh
