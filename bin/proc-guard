@@ -1,708 +1,539 @@
-#!/usr/bin/env bash
-#
-# proc-guard - CPU/RAM pressure guard for Ubuntu 24.04+
-#
-# Purpose:
-#   1) Normal rule: act only when one process has BOTH high CPU and high RAM
-#      for several consecutive samples.
-#   2) Emergency RAM rule: if the whole VM is close to OOM, CPU no longer
-#      matters; act on the largest non-protected RAM consumer.
-#   3) Protect core OS/SSH/network/container-runtime processes.
-#   4) Detect Docker/container IDs in logs when possible.
-#
-# Recommended deployment:
-#   /usr/local/sbin/proc-guard
-# Config:
-#   /etc/proc-guard.conf
-#
-# Start with DRY_RUN=true. Review /var/log/proc-guard.log before enabling
-# real actions.
+#!/usr/bin/python3 -I
+"""Linux CPU/RAM guard. No third-party Python dependencies."""
 
-set -uo pipefail
+import argparse
+import dataclasses
+import fcntl
+import logging
+import os
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
 
-export LC_ALL=C
-
-VERSION="1.0.0"
-CONFIG_FILE="${PROC_GUARD_CONFIG:-/etc/proc-guard.conf}"
-LOCK_FILE="${PROC_GUARD_LOCK:-/run/proc-guard.lock}"
-LOG_FILE="${PROC_GUARD_LOG:-/var/log/proc-guard.log}"
-LOG_TAG="proc-guard"
-CHECK_CONFIG=false
-
-usage() {
-    cat <<'USAGE'
-Usage: proc-guard [OPTIONS]
-
-Options:
-  -c, --config PATH    Use an alternate configuration file.
-      --check-config   Validate configuration and exit.
-      --version        Print version and exit.
-  -h, --help           Show this help and exit.
-
-Environment overrides:
-  PROC_GUARD_CONFIG    Configuration file path.
-  PROC_GUARD_LOCK      Lock file path.
-  PROC_GUARD_LOG       Log file path.
-USAGE
+VERSION = "1.0.1"
+CORE_NAMES = (
+    "systemd", "systemd-journal", "systemd-journald", "systemd-udevd",
+    "systemd-logind", "systemd-resolve", "systemd-resolved", "systemd-network",
+    "systemd-networkd", "NetworkManager", "dbus-daemon", "dbus-broker",
+    "sshd", "sshd-session", "cron", "rsyslogd", "dockerd", "containerd",
+    "containerd-shim", "runc", "qemu-ga", "polkitd", "proc-guard",
+)
+# Linux comm is limited to 15 bytes; executable names may be longer.
+CORE_REGEX = re.compile(r"^(?:" + "|".join(map(re.escape, CORE_NAMES)) + r")(?:-v[0-9]+)?$")
+CORE_CGROUP = re.compile(
+    r"(?:^|/)(?:init\.scope|proc-guard\.service|systemd[^/]*\.service|"
+    r"(?:ssh|sshd|NetworkManager|dbus|cron|rsyslog|docker|containerd|qemu-guest-agent|polkit)\.service)(?:/|$)"
+)
+DEFAULTS = {
+    "CPU_LIMIT_PCT": 150,
+    "MEM_LIMIT_PCT": 15,
+    "RSS_LIMIT_MB": 0,
+    "SAMPLE_INTERVAL": 5,
+    "CONSECUTIVE_LIMIT": 4,
+    "MIN_AGE_SECONDS": 60,
+    "ACTION": "terminate",
+    "GRACE_SECONDS": 5,
+    "EMERGENCY_MEM_AVAILABLE_PCT": 7,
+    "EMERGENCY_CONSECUTIVE": 2,
+    "EMERGENCY_PROCESS_RSS_MB": 512,
+    "EMERGENCY_MIN_AGE_SECONDS": 0,
+    "EMERGENCY_FALLBACK_RSS_MB": 0,
+    "EMERGENCY_ACTION": "terminate",
+    "EMERGENCY_GRACE_SECONDS": 2,
+    "ACTION_COOLDOWN_SECONDS": 30,
+    "EMERGENCY_COOLDOWN_SECONDS": 5,
+    "DRY_RUN": True,
+    "EXEMPT_COMM_REGEX": "",
+    "EXEMPT_CGROUP_REGEX": "",
+    "TARGET_CGROUP_REGEX": "",
 }
-
-
-# -----------------------------------------------------------------------------
-# Defaults - may be overridden by /etc/proc-guard.conf
-# -----------------------------------------------------------------------------
-
-# Normal rule: BOTH CPU and RAM must exceed these thresholds.
-# CPU follows top-style semantics: 100% ~= one fully busy CPU core.
-CPU_LIMIT_PCT=150
-MEM_LIMIT_PCT=15
-
-# Optional absolute RSS requirement for the normal rule.
-# 0 disables it. If non-zero, RAM is considered high when either the percentage
-# threshold OR this absolute RSS threshold is reached.
-RSS_LIMIT_MB=0
-
-# Sampling / persistence.
-SAMPLE_INTERVAL=5
-CONSECUTIVE_LIMIT=4
-MIN_AGE_SECONDS=60
-
-# Normal action: terminate | kill | stop
-ACTION="terminate"
-GRACE_SECONDS=5
-
-# Emergency low-memory protection.
-# When MemAvailable falls to/below this percentage of total RAM for
-# EMERGENCY_CONSECUTIVE samples, the largest eligible process is acted on.
-EMERGENCY_MEM_AVAILABLE_PCT=7
-EMERGENCY_CONSECUTIVE=2
-EMERGENCY_PROCESS_RSS_MB=512
-EMERGENCY_ACTION="terminate"
-EMERGENCY_GRACE_SECONDS=2
-
-# After a real or dry-run action, do not perform another action for this many
-# seconds. This avoids rapid kill loops / restart storms.
-ACTION_COOLDOWN_SECONDS=30
-
-# Start safely. Set false only after reviewing logs.
-DRY_RUN=true
-
-# Core processes that proc-guard must never touch.
-# Keep application workloads (ClickHouse, Java, Node, PHP, Python, etc.) OUT of
-# this list if you want proc-guard to be able to stop them.
-EXEMPT_COMM_REGEX='^(systemd|systemd-journald|systemd-udevd|systemd-logind|systemd-resolved|systemd-networkd|NetworkManager|dbus-daemon|sshd|cron|rsyslogd|dockerd|containerd|containerd-shim|runc)$'
-
-# -----------------------------------------------------------------------------
-# Command-line options
-# -----------------------------------------------------------------------------
-
-while (( $# > 0 )); do
-    case "$1" in
-        -c|--config)
-            if (( $# < 2 )); then
-                echo "Missing path after $1" >&2
-                exit 2
-            fi
-            CONFIG_FILE="$2"
-            shift 2
-            ;;
-        --check-config)
-            CHECK_CONFIG=true
-            shift
-            ;;
-        --version)
-            echo "proc-guard $VERSION"
-            exit 0
-            ;;
-        -h|--help)
-            usage
-            exit 0
-            ;;
-        *)
-            echo "Unknown option: $1" >&2
-            usage >&2
-            exit 2
-            ;;
-    esac
-done
-
-# -----------------------------------------------------------------------------
-# Load local config
-# -----------------------------------------------------------------------------
-
-if [[ -r "$CONFIG_FILE" ]]; then
-    # Root-owned config is intentionally sourced so regex/string values remain
-    # easy to manage. Protect it with root ownership and mode 0640 or stricter.
-    # shellcheck disable=SC1090
-    source "$CONFIG_FILE"
-fi
-
-# -----------------------------------------------------------------------------
-# Validation
-# -----------------------------------------------------------------------------
-
-is_uint() {
-    [[ "$1" =~ ^[0-9]+$ ]]
-}
-
-validate_uint() {
-    local name="$1"
-    local value="$2"
-    if ! is_uint "$value"; then
-        printf 'Invalid %s=%q; expected unsigned integer.\n' "$name" "$value" >&2
-        exit 1
-    fi
-}
-
-validate_uint CPU_LIMIT_PCT "$CPU_LIMIT_PCT"
-validate_uint MEM_LIMIT_PCT "$MEM_LIMIT_PCT"
-validate_uint RSS_LIMIT_MB "$RSS_LIMIT_MB"
-validate_uint SAMPLE_INTERVAL "$SAMPLE_INTERVAL"
-validate_uint CONSECUTIVE_LIMIT "$CONSECUTIVE_LIMIT"
-validate_uint MIN_AGE_SECONDS "$MIN_AGE_SECONDS"
-validate_uint GRACE_SECONDS "$GRACE_SECONDS"
-validate_uint EMERGENCY_MEM_AVAILABLE_PCT "$EMERGENCY_MEM_AVAILABLE_PCT"
-validate_uint EMERGENCY_CONSECUTIVE "$EMERGENCY_CONSECUTIVE"
-validate_uint EMERGENCY_PROCESS_RSS_MB "$EMERGENCY_PROCESS_RSS_MB"
-validate_uint EMERGENCY_GRACE_SECONDS "$EMERGENCY_GRACE_SECONDS"
-validate_uint ACTION_COOLDOWN_SECONDS "$ACTION_COOLDOWN_SECONDS"
-
-if (( SAMPLE_INTERVAL < 1 )); then
-    echo "SAMPLE_INTERVAL must be >= 1." >&2
-    exit 1
-fi
-if (( CONSECUTIVE_LIMIT < 1 )); then
-    echo "CONSECUTIVE_LIMIT must be >= 1." >&2
-    exit 1
-fi
-if (( EMERGENCY_CONSECUTIVE < 1 )); then
-    echo "EMERGENCY_CONSECUTIVE must be >= 1." >&2
-    exit 1
-fi
-if (( MEM_LIMIT_PCT > 100 )); then
-    echo "MEM_LIMIT_PCT must be 0..100." >&2
-    exit 1
-fi
-if (( EMERGENCY_MEM_AVAILABLE_PCT > 100 )); then
-    echo "EMERGENCY_MEM_AVAILABLE_PCT must be 0..100." >&2
-    exit 1
-fi
-
-case "$ACTION" in
-    terminate|kill|stop) ;;
-    *) echo "ACTION must be terminate, kill, or stop." >&2; exit 1 ;;
-esac
-
-case "$EMERGENCY_ACTION" in
-    terminate|kill|stop) ;;
-    *) echo "EMERGENCY_ACTION must be terminate, kill, or stop." >&2; exit 1 ;;
-esac
-
-case "$DRY_RUN" in
-    true|false) ;;
-    *) echo "DRY_RUN must be true or false." >&2; exit 1 ;;
-esac
-
-# Validate the exemption regex. Bash returns status 2 for an invalid regex.
-[[ "" =~ $EXEMPT_COMM_REGEX ]]
-regex_rc=$?
-if (( regex_rc == 2 )); then
-    echo "EXEMPT_COMM_REGEX is not a valid Bash regular expression." >&2
-    exit 1
-fi
-
-if [[ "$CHECK_CONFIG" == "true" ]]; then
-    echo "Configuration OK: $CONFIG_FILE"
-    exit 0
-fi
-
-# -----------------------------------------------------------------------------
-# Single-instance lock
-# -----------------------------------------------------------------------------
-
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "Another proc-guard instance is already running." >&2
-    exit 1
-fi
-
-# -----------------------------------------------------------------------------
-# Host constants
-# -----------------------------------------------------------------------------
-
-NCPU="$(nproc)"
-CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
-
-read_meminfo_value() {
-    local wanted="$1"
-    awk -v key="$wanted" '$1 == key ":" { print $2; exit }' /proc/meminfo
-}
-
-MEM_TOTAL_KB="$(read_meminfo_value MemTotal)"
-if ! is_uint "$MEM_TOTAL_KB" || (( MEM_TOTAL_KB <= 0 )); then
-    echo "Unable to determine MemTotal from /proc/meminfo." >&2
-    exit 1
-fi
-
-# -----------------------------------------------------------------------------
-# Logging
-# -----------------------------------------------------------------------------
-
-log_msg() {
-    local level="$1"
-    shift
-    local msg="$*"
-    local ts
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-
-    # Dedicated file remains useful even if journald is unhealthy.
-    printf '%s [%s] %s\n' "$ts" "$level" "$msg" >> "$LOG_FILE" 2>/dev/null || true
-
-    # Also emit to stderr so systemd/console can capture it.
-    printf '%s [%s] %s\n' "$ts" "$level" "$msg" >&2
-
-    # Best-effort syslog/journal logging; never let logger failure stop guard.
-    if command -v logger >/dev/null 2>&1; then
-        logger --tag "$LOG_TAG" --priority "daemon.${level}" -- "$msg" 2>/dev/null || true
-    fi
-}
-
-# -----------------------------------------------------------------------------
-# CPU helpers
-# -----------------------------------------------------------------------------
-
-read_total_cpu_ticks() {
-    local cpu user nice system idle iowait irq softirq steal
-    read -r cpu user nice system idle iowait irq softirq steal _ < /proc/stat || return 1
-    [[ "$cpu" == "cpu" ]] || return 1
-    printf '%s\n' "$((user + nice + system + idle + iowait + irq + softirq + steal))"
-}
-
-# -----------------------------------------------------------------------------
-# Process readers
-# -----------------------------------------------------------------------------
-
-PROC_TICKS=0
-PROC_START=0
-PROC_STATE=""
-PROC_UID=0
-PROC_RSS_KB=0
-PROC_COMM=""
-
-read_process_data() {
-    local pid="$1"
-    local stat_file="/proc/${pid}/stat"
-    local status_file="/proc/${pid}/status"
-    local comm_file="/proc/${pid}/comm"
-    local stat_line rest key a
-    local -a fields=()
-
-    PROC_TICKS=0
-    PROC_START=0
-    PROC_STATE=""
-    PROC_UID=0
-    PROC_RSS_KB=0
-    PROC_COMM=""
-
-    [[ -r "$stat_file" && -r "$status_file" ]] || return 1
-
-    # Skip kernel threads. Normal userspace processes have /proc/PID/exe.
-    [[ -L "/proc/${pid}/exe" ]] || return 1
-
-    stat_line="$(<"$stat_file")" || return 1
-
-    # /proc/PID/stat field 2 is '(comm)' and may contain spaces/parentheses.
-    # Strip through the final ') ' and parse fields 3 onward.
-    rest="${stat_line##*) }"
-    read -r -a fields <<< "$rest"
-    (( ${#fields[@]} >= 20 )) || return 1
-
-    PROC_STATE="${fields[0]}"                    # field 3
-    PROC_TICKS=$((fields[11] + fields[12]))      # fields 14 + 15
-    PROC_START="${fields[19]}"                  # field 22
-
-    case "$PROC_STATE" in
-        Z|X|x) return 1 ;;
-    esac
-
-    while read -r key a _; do
-        case "$key" in
-            Uid:)   PROC_UID="$a" ;;
-            VmRSS:) PROC_RSS_KB="$a" ;;
-        esac
-    done < "$status_file"
-
-    if [[ -r "$comm_file" ]]; then
-        PROC_COMM="$(<"$comm_file")"
-        PROC_COMM="${PROC_COMM//$'\n'/ }"
-        PROC_COMM="${PROC_COMM//$'\r'/ }"
-    else
-        PROC_COMM="unknown"
-    fi
-
-    is_uint "$PROC_TICKS" || return 1
-    is_uint "$PROC_START" || return 1
-    is_uint "$PROC_UID" || PROC_UID=0
-    is_uint "$PROC_RSS_KB" || PROC_RSS_KB=0
-
-    return 0
-}
-
-process_is_same() {
-    local pid="$1"
-    local expected_start="$2"
-    read_process_data "$pid" || return 1
-    [[ "$PROC_START" == "$expected_start" ]]
-}
-
-is_exempt_process() {
-    local pid="$1"
-    local comm="$2"
-
-    # Always protect init, this guard, and its parent.
-    if (( pid == 1 || pid == $$ || pid == PPID )); then
-        return 0
-    fi
-
-    if [[ -n "$EXEMPT_COMM_REGEX" && "$comm" =~ $EXEMPT_COMM_REGEX ]]; then
-        return 0
-    fi
-
-    return 1
-}
-
-format_pct_x100() {
-    local value="$1"
-    printf '%d.%02d' "$((value / 100))" "$((value % 100))"
-}
-
-# -----------------------------------------------------------------------------
-# Container identification (best effort, only used during action/logging)
-# -----------------------------------------------------------------------------
-
-get_container_info() {
-    local pid="$1"
-    local cgroup_file="/proc/${pid}/cgroup"
-    local content="" id="" name=""
-
-    [[ -r "$cgroup_file" ]] || { printf 'host'; return; }
-    content="$(<"$cgroup_file")"
-
-    # Docker/containerd IDs are typically 64 hex characters somewhere in the
-    # cgroup path (including docker-<id>.scope on systemd cgroups).
-    if [[ "$content" =~ ([0-9a-f]{64}) ]]; then
-        id="${BASH_REMATCH[1]}"
-        if command -v docker >/dev/null 2>&1; then
-            name="$(docker inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##' | head -n1)"
-        fi
-        if [[ -n "$name" ]]; then
-            printf 'docker:%s(%s)' "$name" "${id:0:12}"
-        else
-            printf 'container:%s' "${id:0:12}"
-        fi
-        return
-    fi
-
-    printf 'host'
-}
-
-# -----------------------------------------------------------------------------
-# Action handling
-# -----------------------------------------------------------------------------
-
-LAST_ACTION_EPOCH=0
-
-cooldown_active() {
-    local now="$1"
-    (( LAST_ACTION_EPOCH > 0 && now - LAST_ACTION_EPOCH < ACTION_COOLDOWN_SECONDS ))
-}
-
-take_action() {
-    local reason="$1"
-    local mode="$2"
-    local grace="$3"
-    local pid="$4"
-    local expected_start="$5"
-    local comm="$6"
-    local uid="$7"
-    local cpu_x100="$8"
-    local mem_x100="$9"
-    local rss_mb="${10}"
-
-    local now cpu_display mem_display container_info waited
-    now="$(date +%s)"
-
-    if cooldown_active "$now"; then
-        log_msg notice "Cooldown active; skipping candidate pid=$pid comm=$comm reason=$reason"
-        return 1
-    fi
-
-    if ! process_is_same "$pid" "$expected_start"; then
-        log_msg warning "PID changed/exited before action; skipping pid=$pid reason=$reason"
-        return 1
-    fi
-
-    # Re-check exemption after refreshing process data.
-    if is_exempt_process "$pid" "$PROC_COMM"; then
-        log_msg warning "Candidate became/proved exempt; skipping pid=$pid comm=$PROC_COMM reason=$reason"
-        return 1
-    fi
-
-    cpu_display="$(format_pct_x100 "$cpu_x100")"
-    mem_display="$(format_pct_x100 "$mem_x100")"
-    container_info="$(get_container_info "$pid")"
-
-    if [[ "$DRY_RUN" == "true" ]]; then
-        log_msg warning "DRY-RUN reason=$reason action=$mode pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB"
-        LAST_ACTION_EPOCH="$now"
-        return 0
-    fi
-
-    case "$mode" in
-        stop)
-            log_msg warning "ACTION reason=$reason signal=SIGSTOP pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB"
-            if kill -STOP "$pid" 2>/dev/null; then
-                LAST_ACTION_EPOCH="$now"
-                return 0
-            fi
-            log_msg err "Failed to SIGSTOP pid=$pid"
-            return 1
-            ;;
-
-        kill)
-            log_msg warning "ACTION reason=$reason signal=SIGKILL pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB"
-            if kill -KILL "$pid" 2>/dev/null; then
-                LAST_ACTION_EPOCH="$now"
-                return 0
-            fi
-            log_msg err "Failed to SIGKILL pid=$pid"
-            return 1
-            ;;
-
-        terminate)
-            log_msg warning "ACTION reason=$reason signal=SIGTERM pid=$pid uid=$uid comm=$comm container=$container_info cpu=${cpu_display}% mem=${mem_display}% rss=${rss_mb}MB grace=${grace}s"
-
-            if ! kill -TERM "$pid" 2>/dev/null; then
-                log_msg err "Failed to SIGTERM pid=$pid"
-                return 1
-            fi
-
-            LAST_ACTION_EPOCH="$now"
-            waited=0
-            while (( waited < grace )); do
-                sleep 1
-                ((waited += 1))
-
-                if ! kill -0 "$pid" 2>/dev/null; then
-                    log_msg notice "Process exited after SIGTERM pid=$pid comm=$comm reason=$reason"
-                    return 0
-                fi
-
-                if ! process_is_same "$pid" "$expected_start"; then
-                    log_msg notice "Original process exited / PID reused; SIGKILL cancelled pid=$pid"
-                    return 0
-                fi
-            done
-
-            if process_is_same "$pid" "$expected_start"; then
-                log_msg warning "Escalating to SIGKILL pid=$pid comm=$comm reason=$reason"
-                kill -KILL "$pid" 2>/dev/null || log_msg err "Failed to SIGKILL pid=$pid"
-            fi
+MAX_CONFIG_BYTES = 65536
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
+LOG = logging.getLogger("proc-guard")
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def trusted_fd(path, flags, mode=0o640, single_link=False):
+    """Open without following final symlinks or blocking on special files."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, mode)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"Not a regular file: {path}")
+        if info.st_uid not in {0, os.geteuid()} or info.st_mode & 0o022:
+            raise ConfigError(f"Unsafe owner or writable group/other permissions: {path}")
+        if single_link and info.st_nlink != 1:
+            raise ConfigError(f"Refusing multiply linked runtime file: {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def load_config(path):
+    """Strict literal KEY=value parser; never evaluate shell syntax."""
+    fd = trusted_fd(path, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as source:
+        raw = source.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ConfigError("Configuration exceeds 64 KiB")
+    values = DEFAULTS.copy()
+    seen = set()
+    for number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([A-Z][A-Z0-9_]*)\s*=\s*(.*)", line)
+        if not match:
+            raise ConfigError(f"Line {number}: expected KEY=value")
+        key, value = match.groups()
+        if key not in DEFAULTS:
+            raise ConfigError(f"Line {number}: unknown setting {key}")
+        if key in seen:
+            raise ConfigError(f"Line {number}: duplicate setting {key}")
+        seen.add(key)
+        # Literal quotes, with optional trailing comment. No escape expansion.
+        if value.startswith(("'", '"')):
+            quote = value[0]
+            end = value.find(quote, 1)
+            if end < 0 or not re.fullmatch(r"\s*(?:#.*)?", value[end + 1:]):
+                raise ConfigError(f"Line {number}: invalid quoted value for {key}")
+            value = value[1:end]
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+        default = DEFAULTS[key]
+        if isinstance(default, bool):
+            if value not in ("true", "false"):
+                raise ConfigError(f"{key} must be true or false")
+            values[key] = value == "true"
+        elif isinstance(default, int):
+            if not re.fullmatch(r"[0-9]{1,10}", value):
+                raise ConfigError(f"{key} must be an unsigned decimal integer")
+            parsed = int(value, 10)
+            if parsed > 2_147_483_647:
+                raise ConfigError(f"{key} exceeds supported integer range")
+            values[key] = parsed
+        elif key.endswith("_REGEX"):
+            # POSIX bracket classes silently change meaning in Python regexes.
+            if re.search(r"\[\[:|\[\[\.|\[\[=", value):
+                raise ConfigError(f"{key}: use Python regex syntax, not POSIX bracket classes")
+            try:
+                re.compile(value)
+            except re.error as exc:
+                raise ConfigError(f"Invalid {key}: {exc}") from exc
+            values[key] = value
+        elif value not in ("terminate", "kill"):
+            raise ConfigError(f"{key} must be terminate or kill (stop is no longer supported)")
+        else:
+            values[key] = value
+    for key in ("SAMPLE_INTERVAL", "CONSECUTIVE_LIMIT", "EMERGENCY_CONSECUTIVE"):
+        if values[key] < 1:
+            raise ConfigError(f"{key} must be >= 1")
+    for key in ("MEM_LIMIT_PCT", "EMERGENCY_MEM_AVAILABLE_PCT"):
+        if values[key] > 100:
+            raise ConfigError(f"{key} must be 0..100")
+    fallback = values["EMERGENCY_FALLBACK_RSS_MB"]
+    if fallback and fallback >= values["EMERGENCY_PROCESS_RSS_MB"]:
+        raise ConfigError("EMERGENCY_FALLBACK_RSS_MB must be 0 or below EMERGENCY_PROCESS_RSS_MB")
+    return values
+
+
+class SafeLogHandler(logging.Handler):
+    """Reopen on every record for logrotate; never follow a log symlink."""
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.warned = False
+
+    def emit(self, record):
+        try:
+            fd = trusted_fd(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, single_link=True)
+            with os.fdopen(fd, "a", encoding="utf-8") as output:
+                output.write(self.format(record) + "\n")
+            self.warned = False
+        except (OSError, ConfigError) as exc:
+            if not self.warned:
+                print(f"proc-guard: file logging unavailable: {exc}", file=sys.stderr)
+                self.warned = True
+
+
+def configure_logging(path):
+    LOG.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    for handler in (logging.StreamHandler(), SafeLogHandler(path)):
+        handler.setFormatter(formatter)
+        LOG.addHandler(handler)
+
+
+def clean(text):
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def read_stat(pid):
+    text = Path(f"/proc/{pid}/stat").read_text(errors="replace")
+    left, right = text.find("("), text.rfind(") ")
+    if left < 0 or right <= left:
+        raise ValueError("Malformed /proc stat")
+    fields = text[right + 2:].split()
+    if len(fields) < 22:
+        raise ValueError("Short /proc stat")
+    return clean(text[left + 1:right]), fields
+
+
+@dataclasses.dataclass(frozen=True)
+class Process:
+    pid: int
+    start: int
+    inode: int
+    ticks: int
+    timestamp_ns: int
+    age: float
+    rss_kb: int
+    uid: int
+    comm: str
+    exe: str
+    cgroup: str
+    ppid: int
+
+    @property
+    def identity(self):
+        return self.pid, self.start, self.inode
+
+
+def read_process(pid):
+    """Return a consistent best-effort snapshot or skip unreadable/exited tasks."""
+    path = Path(f"/proc/{pid}")
+    try:
+        inode = path.stat().st_ino
+        comm, fields = read_stat(pid)
+        timestamp = time.monotonic_ns()
+        if fields[0] in ("Z", "X", "x") or int(fields[19]) <= 0:
+            return None
+        exe = os.readlink(path / "exe")  # excludes kernel threads
+        cgroup = (path / "cgroup").read_text(errors="replace").strip()
+        uid = next(int(line.split()[1]) for line in (path / "status").read_text().splitlines() if line.startswith("Uid:"))
+        # Detect exit/reuse while reading the multiple procfs files.
+        _, latest = read_stat(pid)
+        if latest[19] != fields[19] or path.stat().st_ino != inode or latest[0] in ("Z", "X", "x"):
+            return None
+        start = int(fields[19])
+        return Process(pid, start, inode, int(fields[11]) + int(fields[12]), timestamp,
+                       time.clock_gettime(time.CLOCK_BOOTTIME) - start / CLK_TCK,
+                       max(0, int(fields[21]) * PAGE_KB), uid, comm,
+                       clean(os.path.basename(exe.removesuffix(" (deleted)"))), cgroup, int(fields[1]))
+    except (OSError, ValueError, IndexError, StopIteration, UnicodeError):
+        return None
+
+
+def read_memory():
+    values = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("MemTotal", "MemAvailable"):
+            values[key] = int(rest.split()[0])
+    total, available = values["MemTotal"], values["MemAvailable"]
+    if total <= 0 or not 0 <= available <= total:
+        raise ValueError("Invalid MemTotal/MemAvailable")
+    return total, available
+
+
+def ancestors():
+    result = {1, os.getpid()}
+    pid = os.getppid()
+    while pid > 1 and pid not in result:
+        result.add(pid)
+        try:
+            _, fields = read_stat(pid)
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return result
+
+
+def cpu_percent(previous, current):
+    elapsed = current.timestamp_ns - previous.timestamp_ns
+    ticks = current.ticks - previous.ticks
+    if current.identity != previous.identity or elapsed <= 0 or ticks < 0:
+        return None
+    return ticks * 100_000_000_000 / (CLK_TCK * elapsed)
+
+
+def low_memory(total, available, threshold):
+    return threshold > 0 and available * 100 <= total * threshold
+
+
+def pss_kb(process):
+    """PSS better estimates each task's share of shared pages; not exact reclaim."""
+    try:
+        for line in Path(f"/proc/{process.pid}/smaps_rollup").read_text().splitlines():
+            if line.startswith("Pss:"):
+                value = int(line.split()[1])
+                current = read_process(process.pid)
+                if current is not None and current.identity == process.identity:
+                    return value
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def container_info(process):
+    match = re.search(r"(?<![0-9a-f])([0-9a-f]{64})(?![0-9a-f])", process.cgroup)
+    if not match:
+        return "host"
+    container_id = match[1]
+    # Fixed executable path; no shell or pipeline, bounded lookup.
+    try:
+        result = subprocess.run(["/usr/bin/docker", "inspect", "--format", "{{.Name}}", container_id],
+                                capture_output=True, text=True, timeout=2, check=True)
+        name = clean(result.stdout.strip().lstrip("/"))
+        if name:
+            return f"docker:{name[:128]}({container_id[:12]})"
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return f"container:{container_id[:12]}"
+
+
+@dataclasses.dataclass(frozen=True)
+class Candidate:
+    process: Process
+    cpu: float
+    mem: float
+
+
+class Guard:
+    def __init__(self, config):
+        self.config = config
+        self.protected = ancestors()
+        self.previous = {}
+        self.strikes = {}
+        self.emergency_strikes = 0
+        self.last_action = None
+        self.last_emergency = None
+        self.exempt_comm = re.compile(config["EXEMPT_COMM_REGEX"]) if config["EXEMPT_COMM_REGEX"] else None
+        self.exempt_cgroup = re.compile(config["EXEMPT_CGROUP_REGEX"]) if config["EXEMPT_CGROUP_REGEX"] else None
+        self.target_cgroup = re.compile(config["TARGET_CGROUP_REGEX"]) if config["TARGET_CGROUP_REGEX"] else None
+
+    def exempt(self, process):
+        if process.pid in self.protected or process.pid <= 1:
+            return True
+        if (CORE_REGEX.search(process.comm) or CORE_REGEX.search(process.exe)
+                or process.exe.startswith("containerd-shim-") or CORE_CGROUP.search(process.cgroup)):
+            return True
+        if self.exempt_comm and (self.exempt_comm.search(process.comm) or self.exempt_comm.search(process.exe)):
+            return True
+        if self.exempt_cgroup and self.exempt_cgroup.search(process.cgroup):
+            return True
+        return bool(self.target_cgroup and not self.target_cgroup.search(process.cgroup))
+
+    def cooldown_active(self, emergency, now):
+        last = self.last_emergency if emergency else self.last_action
+        interval = self.config["EMERGENCY_COOLDOWN_SECONDS" if emergency else "ACTION_COOLDOWN_SECONDS"]
+        return last is not None and now - last < interval
+
+    def mark_action(self, emergency):
+        self.last_action = time.monotonic()
+        if emergency:
+            self.last_emergency = self.last_action
+
+    def same_eligible(self, expected):
+        current = read_process(expected.pid)
+        return current is not None and current.identity == expected.identity and not self.exempt(current)
+
+    def take_action(self, candidate, emergency):
+        c = self.config
+        p = candidate.process
+        reason = "low-memory" if emergency else "cpu+ram"
+        mode = c["EMERGENCY_ACTION" if emergency else "ACTION"]
+        grace = c["EMERGENCY_GRACE_SECONDS" if emergency else "GRACE_SECONDS"]
+        if self.cooldown_active(emergency, time.monotonic()) or not self.same_eligible(p):
+            return False
+        info = container_info(p)
+        detail = (f"reason={reason} action={mode} pid={p.pid} uid={p.uid} comm={p.comm} "
+                  f"container={info} cpu={candidate.cpu:.2f}% mem={candidate.mem:.2f}% rss={p.rss_kb // 1024}MB")
+        # Never signal a numeric PID, even if pidfd support is unavailable.
+        if c["DRY_RUN"]:
+            if not self.same_eligible(p):
+                return False
+            LOG.warning("DRY-RUN %s", detail)
+            self.mark_action(emergency)
+            return True
+        try:
+            fd = os.pidfd_open(p.pid)
+        except OSError as exc:
+            LOG.warning("Cannot open pidfd for pid=%s: %s; action skipped", p.pid, exc)
+            return False
+        sent = False
+        try:
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            if poller.poll(0) or not self.same_eligible(p):
+                return False
+            sig = signal.SIGKILL if mode == "kill" else signal.SIGTERM
+            # Revalidation immediately precedes the pidfd signal. The fd pins
+            # the original task identity across exit/PID reuse and escalation.
+            signal.pidfd_send_signal(fd, sig)
+            sent = True
+            self.mark_action(emergency)
+            LOG.warning("ACTION signal=%s %s", sig.name, detail)
+            if mode == "terminate":
+                # Poll in bounded chunks so very large grace settings are safe.
+                deadline = time.monotonic() + grace
+                while time.monotonic() < deadline:
+                    remaining = max(0, deadline - time.monotonic())
+                    if poller.poll(min(1000, max(1, int(remaining * 1000)))):
+                        LOG.info("Process exited after SIGTERM pid=%s", p.pid)
+                        return True
+                if not poller.poll(0) and self.same_eligible(p):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    LOG.warning("Escalated to SIGKILL pid=%s reason=%s", p.pid, reason)
+                else:
+                    LOG.info("SIGKILL cancelled: process exited or became protected pid=%s", p.pid)
+            return True
+        except OSError as exc:
+            LOG.warning("Signal action incomplete pid=%s: %s", p.pid, exc)
+            return sent
+        finally:
+            os.close(fd)
+
+    def emergency_candidate(self, candidates):
+        c = self.config
+        eligible = [x for x in candidates if x.process.age >= c["EMERGENCY_MIN_AGE_SECONDS"] and x.process.rss_kb > 0]
+        primary = [x for x in eligible if x.process.rss_kb >= c["EMERGENCY_PROCESS_RSS_MB"] * 1024]
+        fallback = c["EMERGENCY_FALLBACK_RSS_MB"]
+        if not primary and fallback:
+            primary = [x for x in eligible if x.process.rss_kb >= fallback * 1024]
+        if not primary:
+            return None
+        if len(primary) == 1:
+            return primary[0]
+        # Only read smaps during confirmed pressure; use RSS for all if any PSS
+        # is unavailable to keep comparisons consistent.
+        sizes = [pss_kb(x.process) for x in primary]
+        if all(size is not None for size in sizes):
+            return max(zip(primary, sizes), key=lambda pair: (pair[1], pair[0].process.rss_kb))[0]
+        return max(primary, key=lambda x: x.process.rss_kb)
+
+    def sample(self, processes, total, available):
+        c = self.config
+        self.emergency_strikes = self.emergency_strikes + 1 if low_memory(total, available, c["EMERGENCY_MEM_AVAILABLE_PCT"]) else 0
+        self.protected = ancestors()
+        new_previous = {}
+        new_strikes = {}
+        emergency = []
+        normal = []
+        for p in processes:
+            if self.exempt(p):
+                continue
+            new_previous[p.identity] = p
+            previous = self.previous.get(p.identity)
+            cpu = cpu_percent(previous, p) if previous is not None else None
+            mem = p.rss_kb * 100 / total
+            candidate = Candidate(p, cpu if cpu is not None else 0.0, mem)
+            # New tasks may qualify for emergency action without a CPU baseline.
+            emergency.append(candidate)
+            if cpu is None or p.age < c["MIN_AGE_SECONDS"]:
+                continue
+            mem_high = p.rss_kb * 100 >= total * c["MEM_LIMIT_PCT"] or (
+                c["RSS_LIMIT_MB"] > 0 and p.rss_kb >= c["RSS_LIMIT_MB"] * 1024)
+            if cpu >= c["CPU_LIMIT_PCT"] and mem_high:
+                strikes = min(self.strikes.get(p.identity, 0) + 1, c["CONSECUTIVE_LIMIT"])
+                new_strikes[p.identity] = strikes
+                LOG.warning("Normal violation %s/%s pid=%s uid=%s comm=%s cpu=%.2f%% mem=%.2f%% rss=%sMB age=%ss",
+                            strikes, c["CONSECUTIVE_LIMIT"], p.pid, p.uid, p.comm, cpu, mem, p.rss_kb // 1024, int(p.age))
+                if strikes >= c["CONSECUTIVE_LIMIT"]:
+                    normal.append(candidate)
+        self.previous, self.strikes = new_previous, new_strikes
+        # Pressure gets priority; never bypass emergency cooldown with normal actions.
+        if self.emergency_strikes >= c["EMERGENCY_CONSECUTIVE"]:
+            if self.cooldown_active(True, time.monotonic()):
+                return
+            candidate = self.emergency_candidate(emergency)
+            if candidate is None:
+                LOG.warning("SYSTEM MEMORY PRESSURE MemAvailable=%.2f%%; no eligible emergency candidate", available * 100 / total)
+                return
+            p = candidate.process
+            LOG.warning("SYSTEM MEMORY PRESSURE strikes=%s/%s MemAvailable=%.2f%% candidate_pid=%s candidate_comm=%s candidate_rss=%sMB",
+                        self.emergency_strikes, c["EMERGENCY_CONSECUTIVE"], available * 100 / total, p.pid, p.comm, p.rss_kb // 1024)
+            if self.take_action(candidate, True):
+                self.emergency_strikes = 0
+                self.strikes.pop(p.identity, None)
+            return
+        if not self.cooldown_active(False, time.monotonic()):
+            # At most one action per sample, even with cooldown disabled.
+            for candidate in sorted(normal, key=lambda x: (x.cpu, x.process.rss_kb), reverse=True):
+                if self.take_action(candidate, False):
+                    self.strikes.pop(candidate.process.identity, None)
+                    break
+
+    def run(self):
+        c = self.config
+        LOG.info("Started version=%s cpu_limit=%s%% mem_limit=%s%% interval=%ss dry_run=%s",
+                 VERSION, c["CPU_LIMIT_PCT"], c["MEM_LIMIT_PCT"], c["SAMPLE_INTERVAL"], str(c["DRY_RUN"]).lower())
+        while True:
+            try:
+                total, available = read_memory()
+                processes = (read_process(int(p.name)) for p in Path("/proc").iterdir() if p.name.isascii() and p.name.isdecimal())
+                self.sample((p for p in processes if p is not None), total, available)
+            except (OSError, ValueError, KeyError) as exc:
+                self.previous.clear()
+                self.strikes.clear()
+                self.emergency_strikes = 0
+                LOG.error("Sampling failed: %s", exc)
+            time.sleep(c["SAMPLE_INTERVAL"])
+
+
+def verify_pidfd():
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise ConfigError("Real actions require Python/Linux pidfd support; no PID fallback")
+    fd = os.pidfd_open(os.getpid())
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Linux CPU and memory pressure guard")
+    parser.add_argument("-c", "--config", default=os.environ.get("PROC_GUARD_CONFIG", "/etc/proc-guard.conf"))
+    parser.add_argument("--check-config", action="store_true")
+    parser.add_argument("--version", action="version", version=f"proc-guard {VERSION}")
+    args = parser.parse_args()
+    try:
+        config = load_config(args.config)
+        if args.check_config:
+            print(f"Configuration OK: {args.config}")
             return 0
-            ;;
-    esac
-}
+        if not config["DRY_RUN"]:
+            verify_pidfd()
+        lock_path = os.environ.get("PROC_GUARD_LOCK", "/run/proc-guard.lock")
+        lock = trusted_fd(lock_path, os.O_WRONLY | os.O_CREAT, single_link=True)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock)
+            raise ConfigError("Another proc-guard instance is already running") from None
+        try:
+            configure_logging(os.environ.get("PROC_GUARD_LOG", "/var/log/proc-guard.log"))
+            Guard(config).run()
+        finally:
+            os.close(lock)
+    except KeyboardInterrupt:
+        return 0
+    except (ConfigError, OSError, UnicodeError) as exc:
+        print(f"proc-guard: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
-# -----------------------------------------------------------------------------
-# State
-# -----------------------------------------------------------------------------
 
-declare -A PREV_PROC_TICKS
-declare -A PREV_START_TICKS
-declare -A STRIKES
-
-EMERGENCY_STRIKES=0
-
-initial_total="$(read_total_cpu_ticks)" || {
-    echo "Unable to read /proc/stat." >&2
-    exit 1
-}
-
-for proc_dir in /proc/[0-9]*; do
-    pid="${proc_dir##*/}"
-    read_process_data "$pid" || continue
-    PREV_PROC_TICKS["$pid"]="$PROC_TICKS"
-    PREV_START_TICKS["$pid"]="$PROC_START"
-    STRIKES["$pid"]=0
-done
-
-PREV_TOTAL="$initial_total"
-
-log_msg notice "Started version=${VERSION} cpu_limit=${CPU_LIMIT_PCT}% mem_limit=${MEM_LIMIT_PCT}% rss_limit=${RSS_LIMIT_MB}MB interval=${SAMPLE_INTERVAL}s consecutive=${CONSECUTIVE_LIMIT} emergency_mem_available<=${EMERGENCY_MEM_AVAILABLE_PCT}% emergency_consecutive=${EMERGENCY_CONSECUTIVE} emergency_min_rss=${EMERGENCY_PROCESS_RSS_MB}MB action=$ACTION emergency_action=$EMERGENCY_ACTION dry_run=$DRY_RUN"
-
-# -----------------------------------------------------------------------------
-# Main loop
-# -----------------------------------------------------------------------------
-
-while true; do
-    sleep "$SAMPLE_INTERVAL"
-
-    CURRENT_TOTAL="$(read_total_cpu_ticks)" || {
-        log_msg err "Unable to read total CPU statistics."
-        continue
-    }
-
-    TOTAL_DELTA=$((CURRENT_TOTAL - PREV_TOTAL))
-    PREV_TOTAL="$CURRENT_TOTAL"
-    (( TOTAL_DELTA > 0 )) || continue
-
-    MEM_AVAILABLE_KB="$(read_meminfo_value MemAvailable)"
-    if ! is_uint "$MEM_AVAILABLE_KB"; then
-        log_msg err "Unable to read MemAvailable from /proc/meminfo."
-        continue
-    fi
-
-    MEM_AVAILABLE_X100=$((MEM_AVAILABLE_KB * 10000 / MEM_TOTAL_KB))
-    MEM_AVAILABLE_PCT_INT=$((MEM_AVAILABLE_KB * 100 / MEM_TOTAL_KB))
-
-    if (( EMERGENCY_MEM_AVAILABLE_PCT > 0 && MEM_AVAILABLE_PCT_INT <= EMERGENCY_MEM_AVAILABLE_PCT )); then
-        ((EMERGENCY_STRIKES += 1))
-    else
-        EMERGENCY_STRIKES=0
-    fi
-
-    UPTIME_RAW="$(< /proc/uptime)"
-    UPTIME_SECONDS="${UPTIME_RAW%%.*}"
-
-    declare -A CURRENT_PIDS=()
-
-    # Largest eligible process in this sample. Used only by emergency rule.
-    EMERG_PID=0
-    EMERG_START=0
-    EMERG_COMM=""
-    EMERG_UID=0
-    EMERG_CPU_X100=0
-    EMERG_MEM_X100=0
-    EMERG_RSS_MB=0
-
-    ACTION_TAKEN=false
-
-    for proc_dir in /proc/[0-9]*; do
-        pid="${proc_dir##*/}"
-        CURRENT_PIDS["$pid"]=1
-
-        read_process_data "$pid" || continue
-
-        current_ticks="$PROC_TICKS"
-        current_start="$PROC_START"
-        current_uid="$PROC_UID"
-        current_rss_kb="$PROC_RSS_KB"
-        current_comm="$PROC_COMM"
-
-        if is_exempt_process "$pid" "$current_comm"; then
-            STRIKES["$pid"]=0
-            PREV_PROC_TICKS["$pid"]="$current_ticks"
-            PREV_START_TICKS["$pid"]="$current_start"
-            continue
-        fi
-
-        # New PID or PID reuse: establish baseline first.
-        if [[ ! -v PREV_PROC_TICKS["$pid"] ]] ||
-           [[ ! -v PREV_START_TICKS["$pid"] ]] ||
-           [[ "${PREV_START_TICKS[$pid]}" != "$current_start" ]]; then
-            PREV_PROC_TICKS["$pid"]="$current_ticks"
-            PREV_START_TICKS["$pid"]="$current_start"
-            STRIKES["$pid"]=0
-            continue
-        fi
-
-        previous_ticks="${PREV_PROC_TICKS[$pid]}"
-        process_delta=$((current_ticks - previous_ticks))
-
-        PREV_PROC_TICKS["$pid"]="$current_ticks"
-        PREV_START_TICKS["$pid"]="$current_start"
-
-        if (( process_delta < 0 )); then
-            STRIKES["$pid"]=0
-            continue
-        fi
-
-        # top-style process CPU percentage, scaled by 100.
-        CPU_X100=$((process_delta * NCPU * 10000 / TOTAL_DELTA))
-        MEM_X100=$((current_rss_kb * 10000 / MEM_TOTAL_KB))
-        RSS_MB=$((current_rss_kb / 1024))
-
-        PROCESS_AGE=$((UPTIME_SECONDS - current_start / CLK_TCK))
-        if (( PROCESS_AGE < MIN_AGE_SECONDS )); then
-            STRIKES["$pid"]=0
-            continue
-        fi
-
-        # Track largest eligible RAM consumer for emergency pressure handling.
-        if (( RSS_MB >= EMERGENCY_PROCESS_RSS_MB && RSS_MB > EMERG_RSS_MB )); then
-            EMERG_PID="$pid"
-            EMERG_START="$current_start"
-            EMERG_COMM="$current_comm"
-            EMERG_UID="$current_uid"
-            EMERG_CPU_X100="$CPU_X100"
-            EMERG_MEM_X100="$MEM_X100"
-            EMERG_RSS_MB="$RSS_MB"
-        fi
-
-        # Normal rule: BOTH CPU and memory high for consecutive samples.
-        CPU_HIGH=false
-        MEM_HIGH=false
-
-        if (( CPU_X100 >= CPU_LIMIT_PCT * 100 )); then
-            CPU_HIGH=true
-        fi
-
-        if (( MEM_X100 >= MEM_LIMIT_PCT * 100 )); then
-            MEM_HIGH=true
-        fi
-
-        if (( RSS_LIMIT_MB > 0 && RSS_MB >= RSS_LIMIT_MB )); then
-            MEM_HIGH=true
-        fi
-
-        if [[ "$CPU_HIGH" == "true" && "$MEM_HIGH" == "true" ]]; then
-            strikes="${STRIKES[$pid]:-0}"
-            ((strikes += 1))
-            STRIKES["$pid"]="$strikes"
-
-            log_msg warning "Normal violation ${strikes}/${CONSECUTIVE_LIMIT} pid=$pid uid=$current_uid comm=$current_comm cpu=$(format_pct_x100 "$CPU_X100")% mem=$(format_pct_x100 "$MEM_X100")% rss=${RSS_MB}MB age=${PROCESS_AGE}s"
-
-            if (( strikes >= CONSECUTIVE_LIMIT )); then
-                if take_action "cpu+ram" "$ACTION" "$GRACE_SECONDS" "$pid" "$current_start" "$current_comm" "$current_uid" "$CPU_X100" "$MEM_X100" "$RSS_MB"; then
-                    ACTION_TAKEN=true
-                fi
-                STRIKES["$pid"]=0
-            fi
-        else
-            STRIKES["$pid"]=0
-        fi
-    done
-
-    # Emergency rule: whole VM is close to OOM. CPU does not matter here.
-    # Act on one largest eligible memory consumer, then cooldown.
-    if [[ "$ACTION_TAKEN" == "false" ]] &&
-       (( EMERGENCY_STRIKES >= EMERGENCY_CONSECUTIVE )) &&
-       (( EMERG_PID > 0 )); then
-
-        log_msg warning "SYSTEM MEMORY PRESSURE strikes=${EMERGENCY_STRIKES}/${EMERGENCY_CONSECUTIVE} MemAvailable=$(format_pct_x100 "$MEM_AVAILABLE_X100")% candidate_pid=$EMERG_PID candidate_comm=$EMERG_COMM candidate_rss=${EMERG_RSS_MB}MB"
-
-        if take_action "low-memory" "$EMERGENCY_ACTION" "$EMERGENCY_GRACE_SECONDS" "$EMERG_PID" "$EMERG_START" "$EMERG_COMM" "$EMERG_UID" "$EMERG_CPU_X100" "$EMERG_MEM_X100" "$EMERG_RSS_MB"; then
-            ACTION_TAKEN=true
-            EMERGENCY_STRIKES=0
-        fi
-    fi
-
-    # Clean stale state for exited PIDs.
-    for old_pid in "${!PREV_PROC_TICKS[@]}"; do
-        if [[ ! -v CURRENT_PIDS["$old_pid"] ]]; then
-            unset 'PREV_PROC_TICKS[$old_pid]'
-            unset 'PREV_START_TICKS[$old_pid]'
-            unset 'STRIKES[$old_pid]'
-        fi
-    done
-
-done
+if __name__ == "__main__":
+    sys.exit(main())

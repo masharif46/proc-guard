@@ -29,7 +29,8 @@ systemctl disable --now proc-guard.service 2>/dev/null || true
 rm -f /etc/systemd/system/proc-guard.service
 rm -f /usr/local/sbin/proc-guard
 rm -f /etc/logrotate.d/proc-guard
-rm -f /run/proc-guard.lock
+# Keep the lock inode: an independently started monitor may still hold it.
+# /run is cleared on reboot.
 systemctl daemon-reload
 systemctl reset-failed proc-guard.service 2>/dev/null || true
 

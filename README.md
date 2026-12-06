@@ -1,6 +1,6 @@
 # proc-guard
 
-`proc-guard` is a lightweight Bash daemon for Ubuntu 24.04+ that protects a Linux host or VM from runaway processes consuming excessive CPU and memory.
+`proc-guard` is a lightweight Python 3 daemon for Ubuntu 24.04+ that protects a Linux host or VM from runaway processes consuming excessive CPU and memory.
 
 It was designed for servers where the offender is not known in advance. A workload may be ClickHouse, Java, Node.js/Next.js, PHP, Python, a Dockerized application, or another process. `proc-guard` watches processes directly through `/proc` and can take action when configured thresholds are sustained.
 
@@ -11,21 +11,21 @@ It was designed for servers where the offender is not known in advance. A worklo
 `proc-guard` has two independent protection paths:
 
 1. **Normal CPU + RAM rule** - a process must exceed both the configured CPU and memory thresholds for several consecutive samples.
-2. **Emergency low-memory rule** - when the whole machine is close to running out of available RAM, CPU no longer matters; the largest eligible memory consumer can be acted on.
+2. **Emergency low-memory rule** - when the whole machine is close to running out of available RAM, CPU no longer matters; the largest eligible memory consumer by PSS when available, otherwise RSS can be acted on.
 
 Additional protections include:
 
 - consecutive-sample checks to ignore short spikes;
-- a minimum process age;
-- a protected process regex for SSH, systemd, networking, and container runtimes;
-- PID reuse protection before signals are sent;
+- separate normal and emergency minimum process ages;
+- built-in protections for SSH, systemd, networking, container runtimes, and the guard ancestry; optional cgroup protections and allowlist;
+- Linux PID file descriptors (pidfds) with identity and protection rechecks;
 - SIGTERM followed by SIGKILL escalation when `ACTION="terminate"`;
-- a global cooldown to reduce restart/kill loops;
+- independent emergency cooldown and a normal cooldown after any action;
 - best-effort Docker/container identification in action logs;
-- dedicated file logging plus journald/syslog output;
+- dedicated file logging plus stderr (captured by journald under systemd);
 - a single-instance lock;
 - systemd integration and OOM protection for the guard itself;
-- a safe dry-run smoke test.
+- a safe dry-run smoke test and regression tests (real signals only target test-owned child processes).
 
 ## Default policy
 
@@ -44,16 +44,19 @@ GRACE_SECONDS=5
 EMERGENCY_MEM_AVAILABLE_PCT=7
 EMERGENCY_CONSECUTIVE=2
 EMERGENCY_PROCESS_RSS_MB=512
+EMERGENCY_MIN_AGE_SECONDS=0
+EMERGENCY_FALLBACK_RSS_MB=0
 EMERGENCY_ACTION="terminate"
 EMERGENCY_GRACE_SECONDS=2
 
 ACTION_COOLDOWN_SECONDS=30
+EMERGENCY_COOLDOWN_SECONDS=5
 DRY_RUN=true
 ```
 
 Under the normal rule, a process must use at least about **150% CPU** (roughly 1.5 CPU cores) and at least **15% of total RAM** for four consecutive 5-second samples (about 20 seconds).
 
-Under the emergency rule, when `MemAvailable` is at or below 7% for two samples, `proc-guard` can select the largest eligible process using at least 512 MiB RSS. CPU usage is intentionally ignored in emergency mode because memory exhaustion can make SSH, systemd, networking, journald, and the QEMU guest agent unresponsive even when the offender is not CPU-bound.
+Under the emergency rule, when `MemAvailable` is at or below 7% for two samples, `proc-guard` can select the eligible process using at least 512 MiB RSS with the largest PSS (RSS when PSS is unavailable). CPU usage is intentionally ignored in emergency mode because memory exhaustion can make SSH, systemd, networking, journald, and the QEMU guest agent unresponsive even when the offender is not CPU-bound.
 
 ## CPU percentage semantics
 
@@ -63,7 +66,7 @@ CPU usage follows `top`-style per-process semantics:
 - `200%` ~= two fully busy CPU cores
 - `400%` ~= four fully busy CPU cores
 
-A multithreaded process can therefore exceed 100%.
+A multithreaded process can therefore exceed 100%. CPU usage is computed from process tick deltas divided by elapsed monotonic time and the kernel clock tick rate, without depending on `nproc` or aggregate `/proc/stat` values.
 
 ## Docker support
 
@@ -71,21 +74,19 @@ Processes inside Docker containers are still normal Linux processes on the host/
 
 When possible, action logs include the Docker/container ID and container name. Container identification is best-effort and informational. `proc-guard` signals the selected Linux PID; it does not call `docker stop`.
 
-If a container has a restart policy such as `always` or `unless-stopped`, Docker may restart the application after its process exits. The global cooldown helps prevent rapid repeated actions.
+If a container has a restart policy such as `always` or `unless-stopped`, Docker may restart the application after its process exits. Separate normal and emergency cooldowns help prevent rapid repeated actions.
 
 ## Requirements
 
 Designed for Ubuntu 24.04+ with:
 
-- Bash 5+
-- systemd
-- `/proc`
-- `flock` (util-linux)
-- `awk`
-- `nproc`
-- `getconf`
-- `logger` (optional; file logging still works without it)
-- Docker CLI (optional; only used to resolve container names in logs)
+- Python 3.10+ (standard library only; Ubuntu 24.04 provides Python 3.12)
+- Bash and standard core utilities for installation and testing
+- systemd and Linux `/proc`
+- Linux pidfd support for real actions (available on Ubuntu 24.04 kernels); no unsafe numeric-PID fallback
+- Docker CLI at `/usr/bin/docker` (optional; lookup is limited to two seconds)
+
+Real actions require adequate privileges to inspect and signal selected tasks. Unreadable or inconsistent process snapshots are skipped. Run on the host/VM, not inside an arbitrary constrained container.
 
 ## Repository layout
 
@@ -98,6 +99,7 @@ proc-guard/
 ├── scripts/install.sh
 ├── scripts/uninstall.sh
 ├── scripts/smoke-test.sh
+├── tests/test_proc_guard.py
 ├── docs/CONFIGURATION.md
 ├── docs/TROUBLESHOOTING.md
 ├── .github/workflows/ci.yml
@@ -123,12 +125,12 @@ The installer places:
 /etc/proc-guard.conf
 /etc/systemd/system/proc-guard.service
 /etc/logrotate.d/proc-guard
-/var/log/proc-guard.log
+/var/log/proc-guard.log (created on first start)
 ```
 
-If `/etc/proc-guard.conf` already exists, the installer preserves it. Use `--force-config` only when you intentionally want to replace the existing config; the installer creates a timestamped backup first.
+If `/etc/proc-guard.conf` already exists, the installer preserves it. Use `--force-config` only when you intentionally want to replace the existing config; the installer creates a private backup first. Configuration is checked before the engine is replaced. If the service is already running, restart it after reviewing the configuration, or explicitly use `--enable-now` to restart it.
 
-You can install and immediately enable/start the dry-run service with:
+You can install and immediately enable/start the service with (check that your existing configuration still has `DRY_RUN=true` first):
 
 ```bash
 sudo ./scripts/install.sh --enable-now
@@ -139,7 +141,6 @@ sudo ./scripts/install.sh --enable-now
 Before using systemd, validate syntax and configuration:
 
 ```bash
-sudo bash -n /usr/local/sbin/proc-guard
 sudo /usr/local/sbin/proc-guard --check-config
 ```
 
@@ -152,7 +153,7 @@ sudo /usr/local/sbin/proc-guard
 A successful startup prints a line similar to:
 
 ```text
-2026-09-14 12:00:00 [notice] Started version=1.0.0 cpu_limit=150% mem_limit=15% ... dry_run=true
+2026-12-07 12:00:00 [INFO] Started version=1.0.1 cpu_limit=150% mem_limit=15% ... dry_run=true
 ```
 
 In another terminal:
@@ -166,7 +167,7 @@ Stop the foreground process with `Ctrl+C` before starting the systemd service. T
 
 ## Safe functional smoke test
 
-The repository contains an isolated dry-run test. It does **not** modify `/etc/proc-guard.conf` and does **not** kill the generated test process.
+The repository contains an isolated dry-run test. It does **not** modify `/etc/proc-guard.conf` or allow the monitor to signal any process. The test script cleans up its own CPU burner afterward.
 
 ```bash
 ./scripts/smoke-test.sh
@@ -179,6 +180,8 @@ PASS: proc-guard detected PID ... and reached the DRY-RUN action path.
 ```
 
 The test temporarily runs a `yes` process, uses an isolated temporary config/log/lock, and verifies that the guard reaches the `DRY-RUN reason=cpu+ram` path.
+
+Run `make test` for the configuration and policy regression suite, including real pidfd actions against explicitly created test children. No full-host real-action mode is used in tests.
 
 ## Start with systemd
 
@@ -243,19 +246,26 @@ sudo systemctl status proc-guard.service --no-pager
 sudo tail -f /var/log/proc-guard.log
 ```
 
-With `ACTION="terminate"`, the guard sends SIGTERM first and waits for the configured grace period. If the exact same process is still alive, it escalates to SIGKILL. PID identity is rechecked to reduce PID-reuse risk.
+With `ACTION="terminate"`, the guard sends SIGTERM first and waits for the configured grace period. If the exact same process is still alive, it escalates to SIGKILL. Signals are sent through a pidfd, not a numeric PID, and identity and exemptions are checked before each signal. Protection checks cannot be made atomic with a concurrent `exec` or cgroup change; use a narrow cgroup allowlist for real actions.
 
 ## Protected processes
 
-The default protected list is:
+Core process names (including the truncated `systemd-journal`, `systemd-resolve`, and `systemd-network`) and executable basenames are protected by built-in rules in `bin/proc-guard`. Critical service cgroups, PID 1, the guard and its ancestors are also protected. The list is a safety net, not an exhaustive inventory of essential services.
 
-```bash
-EXEMPT_COMM_REGEX='^(systemd|systemd-journald|systemd-udevd|systemd-logind|systemd-resolved|systemd-networkd|NetworkManager|dbus-daemon|sshd|cron|rsyslogd|dockerd|containerd|containerd-shim|runc)$'
+Add your own protection with `EXEMPT_COMM_REGEX` and `EXEMPT_CGROUP_REGEX`. For real actions, prefer restricting candidates to known application cgroups with `TARGET_CGROUP_REGEX`, for example:
+
+```ini
+TARGET_CGROUP_REGEX='/my-workload\.service(?:/|$)'
 ```
 
-Do not casually add workload processes to this list. If `clickhouse-server`, `java`, `node`, `php`, etc. are exempted, they cannot be selected even during emergency memory pressure.
+Inspect actual cgroup paths before using an allowlist:
 
-Linux `/proc/PID/comm` is limited to 15 characters. For example, `clickhouse-server` may appear as `clickhouse-serv` in logs.
+```bash
+cat /proc/PID/cgroup
+ps -eo pid,comm,args
+```
+
+Linux `/proc/PID/comm` is limited to 15 bytes. For example, `clickhouse-server` may appear as `clickhouse-serv`. A process can change its name; do not rely on process names as security identities. Built-in and user exemptions are additive, even if an older config provides a shorter exemption list.
 
 ## Emergency mode considerations
 
@@ -267,7 +277,11 @@ Set this value to `0` to disable emergency mode:
 EMERGENCY_MEM_AVAILABLE_PCT=0
 ```
 
-The emergency rule only considers eligible processes using at least `EMERGENCY_PROCESS_RSS_MB` MiB of RSS.
+Confirmed emergency pressure takes priority over normal actions, even if the emergency cooldown is active or no candidate qualifies. The threshold comparison uses the exact ratio, not rounded percentages. Newly started processes can qualify using `EMERGENCY_MIN_AGE_SECONDS` (default `0`).
+
+The emergency rule first considers eligible processes using at least `EMERGENCY_PROCESS_RSS_MB` MiB of RSS. If no such process exists, an optional `EMERGENCY_FALLBACK_RSS_MB` lower floor can be configured (disabled by default). PSS, when available for all candidates, helps reduce distortion from shared pages, but neither RSS nor PSS guarantees the amount of memory reclaimed. If no candidate qualifies, the guard logs the condition and does not lower the threshold automatically.
+
+Use cgroup resource limits for aggregate workloads: proc-guard still selects **individual processes**, not whole cgroups. It does not replace the kernel OOM killer, systemd-oomd, or a cgroup-aware policy. Avoid real-action testing on a production host.
 
 ## Why not rely only on CPU + RAM together?
 
@@ -310,7 +324,11 @@ sudo ./scripts/uninstall.sh --purge
 
 The service runs as root because signaling processes owned by arbitrary users requires elevated privileges. The systemd unit applies basic hardening while retaining access to `/proc`, `/run`, `/var/log`, and process signaling.
 
-The configuration file is sourced by Bash and therefore must be writable only by trusted administrators. The installer sets it to `root:root` mode `0640`.
+Configuration is parsed as literal key/value data and never executed. When running as root, config files must be root-owned regular files and may not be writable by group/other users; final-component symlinks are rejected. The installer sets it to `root:root` mode `0640`. Keep the installation, configuration, and runtime paths inside trusted directories.
+
+## Upgrading from 1.0.0
+
+The command name and main numeric settings remain compatible. The engine now uses Python rather than Bash. `--check-config` rejects missing files, unsupported keys, duplicate keys, invalid values, and shell expressions for numeric/boolean/action settings. Regex syntax is Python rather than Bash POSIX ERE; the old packaged regex works, but custom POSIX character classes must be migrated. `ACTION=stop` and `EMERGENCY_ACTION=stop` are rejected because SIGSTOP retains RAM and can leave processes frozen indefinitely. Use `terminate` or `kill`. Review new emergency age/cooldown options and keep dry-run enabled before restarting an upgraded service.
 
 See [SECURITY.md](SECURITY.md) for vulnerability reporting guidance.
 

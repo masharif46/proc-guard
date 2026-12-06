@@ -6,11 +6,9 @@ ConditionPathExists=/usr/local/sbin/proc-guard
 
 [Service]
 Type=simple
+UMask=0027
 User=root
 Group=root
-ExecStartPre=/usr/bin/touch /var/log/proc-guard.log
-ExecStartPre=/usr/bin/chown root:root /var/log/proc-guard.log
-ExecStartPre=/usr/bin/chmod 0640 /var/log/proc-guard.log
 ExecStart=/usr/local/sbin/proc-guard
 Restart=on-failure
 RestartSec=3

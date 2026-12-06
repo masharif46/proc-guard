@@ -8,27 +8,13 @@ permissions:
   contents: read
 
 jobs:
-  shell:
-    runs-on: ubuntu-latest
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Install ShellCheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
-
-      - name: Bash syntax
-        run: |
-          bash -n bin/proc-guard
-          bash -n scripts/install.sh
-          bash -n scripts/uninstall.sh
-          bash -n scripts/smoke-test.sh
-
-      - name: ShellCheck
-        run: shellcheck bin/proc-guard scripts/*.sh
-
-      - name: Config validation
-        run: PROC_GUARD_CONFIG="$PWD/config/proc-guard.conf" ./bin/proc-guard --check-config
-
-      - name: Dry-run smoke test
-        run: ./scripts/smoke-test.sh
+      - name: Syntax, configuration, regression tests and dry-run smoke test
+        run: make test

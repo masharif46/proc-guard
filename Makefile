@@ -3,14 +3,13 @@ SHELL := /usr/bin/env bash
 .PHONY: check test install uninstall
 
 check:
-	bash -n bin/proc-guard
-	bash -n scripts/install.sh
-	bash -n scripts/uninstall.sh
-	bash -n scripts/smoke-test.sh
-	PROC_GUARD_CONFIG="$(CURDIR)/config/proc-guard.conf" ./bin/proc-guard --check-config
-	@if command -v shellcheck >/dev/null 2>&1; then shellcheck bin/proc-guard scripts/*.sh; else echo "shellcheck not installed; skipping"; fi
+	python3 -I -c 'import pathlib; compile(pathlib.Path("bin/proc-guard").read_bytes(), "bin/proc-guard", "exec")'
+	@for script in scripts/*.sh; do bash -n "$$script" || exit; done
+	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; cp config/proc-guard.conf "$$tmp"; chmod 0600 "$$tmp"; ./bin/proc-guard --config "$$tmp" --check-config
+	@if command -v shellcheck >/dev/null 2>&1; then shellcheck scripts/*.sh; else echo "shellcheck not installed; skipping"; fi
 
 test: check
+	python3 -B -m unittest discover -s tests -v
 	./scripts/smoke-test.sh
 
 install:

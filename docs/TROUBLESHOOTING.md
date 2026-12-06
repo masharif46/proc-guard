@@ -1,13 +1,13 @@
 # Troubleshooting
 
-## `bash -n` succeeds but the daemon is not running
+## Configuration validation succeeds but the daemon is not running
 
-`bash -n` only checks shell syntax. It does not execute the script.
+`--check-config` validates settings only; it does not start monitoring. Check permissions, the lock, and pidfd support if real actions are enabled.
 
 Test the daemon manually:
 
 ```bash
-sudo /usr/bin/bash /usr/local/sbin/proc-guard
+sudo /usr/local/sbin/proc-guard
 ```
 
 A successful startup prints a `Started ...` line and remains in the foreground.
@@ -50,12 +50,12 @@ sudo systemd-analyze verify /etc/systemd/system/proc-guard.service
 
 ## `/var/log/proc-guard.log` does not exist
 
-The script creates the log on its first successful `log_msg` call. The packaged systemd unit also touches the file before start.
+The script creates the log on its first successful `log_msg` call. The engine opens the log securely, rejecting unsafe files.
 
 If the file is still missing, test the script in the foreground and inspect the startup error:
 
 ```bash
-sudo /usr/bin/bash -x /usr/local/sbin/proc-guard
+sudo /usr/local/sbin/proc-guard
 ```
 
 ## Service cannot communicate with systemd: `Transport endpoint is not connected`
@@ -90,11 +90,11 @@ If the whole machine approaches OOM, the emergency rule ignores CPU and can sele
 
 ## Dry-run keeps logging the same offender
 
-Dry-run actions also update the global cooldown. When the cooldown expires, a still-offending process can be logged again. This is intentional and helps demonstrate how often real actions would occur.
+Dry-run actions also update the applicable cooldowns. When the cooldown expires, a still-offending process can be logged again. This is intentional and helps demonstrate how often real actions would occur.
 
 ## Service starts but Docker container name shows as `container:<id>` or `host`
 
-Container name resolution is best-effort. The Docker CLI must exist and be able to inspect the container from the host namespace. Detection failure does not affect CPU/RAM monitoring or signal delivery.
+Container name resolution is best-effort. The Docker CLI must exist and be able to inspect the container from the host namespace. Name lookups time out after two seconds. Detection failure does not affect CPU/RAM monitoring or signal delivery.
 
 ## Check current thresholds
 
@@ -115,3 +115,15 @@ RAM:
 ```bash
 ps -eo pid,ppid,user,stat,%cpu,%mem,rss,comm,args --sort=-rss | head -25
 ```
+
+## Config from 1.0.0 is rejected
+
+Check file ownership and mode (`root:root`, `0640` for the installed configuration), unknown/duplicate keys and unsupported `stop` actions. Config values are literal, not shell code. Convert POSIX regex bracket classes to Python regex equivalents. See [CONFIGURATION.md](CONFIGURATION.md).
+
+## Emergency pressure but no eligible candidate
+
+Check the emergency RSS threshold, independent age limit and target/exemption rules. The optional smaller RSS floor is disabled by default. Aggregate memory from many processes can exhaust the host without a single large offender; use cgroup memory limits. Do not deliberately cause OOM on a production host.
+
+## Real actions refused because pidfd is unavailable
+
+Keep `DRY_RUN=true` until using a supported Linux kernel and Python runtime. No numeric PID fallback is provided.

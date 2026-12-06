@@ -7,3 +7,6 @@
 .vscode/
 coverage/
 .tmp/
+
+__pycache__/
+*.pyc
