@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 CORE_NAMES = (
     "systemd", "systemd-journal", "systemd-journald", "systemd-udevd",
     "systemd-logind", "systemd-resolve", "systemd-resolved", "systemd-network",
@@ -36,6 +36,10 @@ DEFAULTS = {
     "SAMPLE_INTERVAL": 5,
     "CONSECUTIVE_LIMIT": 4,
     "MIN_AGE_SECONDS": 60,
+    "REPORT_INTERVAL_SECONDS": 60,
+    "REPORT_TOP_N": 5,
+    "REPORT_CPU_PCT": 80,
+    "REPORT_RSS_MB": 1024,
     "ACTION": "terminate",
     "GRACE_SECONDS": 5,
     "EMERGENCY_MEM_AVAILABLE_PCT": 7,
@@ -141,6 +145,8 @@ def load_config(path):
     for key in ("MEM_LIMIT_PCT", "EMERGENCY_MEM_AVAILABLE_PCT"):
         if values[key] > 100:
             raise ConfigError(f"{key} must be 0..100")
+    if not 1 <= values["REPORT_TOP_N"] <= 50:
+        raise ConfigError("REPORT_TOP_N must be 1..50")
     fallback = values["EMERGENCY_FALLBACK_RSS_MB"]
     if fallback and fallback >= values["EMERGENCY_PROCESS_RSS_MB"]:
         raise ConfigError("EMERGENCY_FALLBACK_RSS_MB must be 0 or below EMERGENCY_PROCESS_RSS_MB")
@@ -315,6 +321,8 @@ class Guard:
         self.config = config
         self.protected = ancestors()
         self.previous = {}
+        self.report_previous = None
+        self.last_report = None
         self.strikes = {}
         self.emergency_strikes = 0
         self.last_action = None
@@ -423,16 +431,57 @@ class Guard:
             return max(zip(primary, sizes), key=lambda pair: (pair[1], pair[0].process.rss_kb))[0]
         return max(primary, key=lambda x: x.process.rss_kb)
 
+    def resource_report(self, rows, total, available):
+        """Report readable processes independently of signal eligibility or strikes."""
+        c = self.config
+        top_n = c["REPORT_TOP_N"]
+        cpu_limit, rss_limit = c["REPORT_CPU_PCT"], c["REPORT_RSS_MB"]
+        measured = [row for row in rows if row[1] is not None]
+        high_cpu = sum(cpu_limit > 0 and row[1] >= cpu_limit for row in measured)
+        high_ram = sum(rss_limit > 0 and row[0].rss_kb >= rss_limit * 1024 for row in rows)
+        LOG.info("RESOURCE SUMMARY processes=%s cpu_measured=%s available_ram=%.2f%% "
+                 "available_mib=%.1f total_mib=%.1f high_cpu_count=%s high_ram_count=%s "
+                 "report_cpu_limit=%s%% report_rss_limit=%sMiB top_n=%s",
+                 len(rows), len(measured), available * 100 / total, available / 1024,
+                 total / 1024, high_cpu, high_ram, cpu_limit, rss_limit, top_n)
+        cpu_rows = sorted(measured, key=lambda row: (-row[1], -row[0].rss_kb, row[0].pid))[:top_n]
+        ram_rows = sorted(rows, key=lambda row: (-row[0].rss_kb, row[0].pid))[:top_n]
+        for kind, ranked in (("CPU", cpu_rows), ("RAM", ram_rows)):
+            for rank, (p, cpu, excluded) in enumerate(ranked, 1):
+                cpu_value = "n/a" if cpu is None else f"{cpu:.2f}%"
+                cpu_flag = ("disabled" if not cpu_limit else "unknown" if cpu is None
+                            else str(cpu >= cpu_limit).lower())
+                ram_flag = ("disabled" if not rss_limit else
+                            str(p.rss_kb >= rss_limit * 1024).lower())
+                LOG.info("TOP %s rank=%s pid=%s uid=%s comm=%r exe=%r cpu=%s mem=%.2f%% "
+                         "rss_mib=%.1f high_cpu=%s high_ram=%s action_excluded=%s",
+                         kind, rank, p.pid, p.uid, p.comm, p.exe, cpu_value,
+                         p.rss_kb * 100 / total, p.rss_kb / 1024, cpu_flag, ram_flag,
+                         str(excluded).lower())
+
     def sample(self, processes, total, available):
         c = self.config
         self.emergency_strikes = self.emergency_strikes + 1 if low_memory(total, available, c["EMERGENCY_MEM_AVAILABLE_PCT"]) else 0
         self.protected = ancestors()
         new_previous = {}
         new_strikes = {}
+        report_enabled = c["REPORT_INTERVAL_SECONDS"] > 0
+        now = time.monotonic()
+        report_due = report_enabled and self.report_previous is not None and (
+            self.last_report is None or now - self.last_report >= c["REPORT_INTERVAL_SECONDS"])
+        report_previous = {} if report_enabled else None
+        report_rows = []
         emergency = []
         normal = []
         for p in processes:
-            if self.exempt(p):
+            excluded = self.exempt(p)
+            if report_enabled:
+                report_previous[p.identity] = p
+                if report_due:
+                    old = self.report_previous.get(p.identity)
+                    report_cpu = cpu_percent(old, p) if old is not None else None
+                    report_rows.append((p, report_cpu, excluded))
+            if excluded:
                 continue
             new_previous[p.identity] = p
             previous = self.previous.get(p.identity)
@@ -453,6 +502,10 @@ class Guard:
                 if strikes >= c["CONSECUTIVE_LIMIT"]:
                     normal.append(candidate)
         self.previous, self.strikes = new_previous, new_strikes
+        self.report_previous = report_previous
+        if report_due:
+            self.resource_report(report_rows, total, available)
+            self.last_report = now
         # Pressure gets priority; never bypass emergency cooldown with normal actions.
         if self.emergency_strikes >= c["EMERGENCY_CONSECUTIVE"]:
             if self.cooldown_active(True, time.monotonic()):
@@ -479,6 +532,9 @@ class Guard:
         c = self.config
         LOG.info("Started version=%s cpu_limit=%s%% mem_limit=%s%% interval=%ss dry_run=%s",
                  VERSION, c["CPU_LIMIT_PCT"], c["MEM_LIMIT_PCT"], c["SAMPLE_INTERVAL"], str(c["DRY_RUN"]).lower())
+        if c["REPORT_INTERVAL_SECONDS"]:
+            LOG.info("Resource reporting enabled interval=%ss top_n=%s cpu_flag=%s%% rss_flag=%sMiB (report only)",
+                     c["REPORT_INTERVAL_SECONDS"], c["REPORT_TOP_N"], c["REPORT_CPU_PCT"], c["REPORT_RSS_MB"])
         while True:
             try:
                 total, available = read_memory()
@@ -486,6 +542,7 @@ class Guard:
                 self.sample((p for p in processes if p is not None), total, available)
             except (OSError, ValueError, KeyError) as exc:
                 self.previous.clear()
+                self.report_previous = None
                 self.strikes.clear()
                 self.emergency_strikes = 0
                 LOG.error("Sampling failed: %s", exc)

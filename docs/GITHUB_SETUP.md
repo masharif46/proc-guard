@@ -26,7 +26,7 @@ After extracting the release archive:
 cd proc-guard
 git init
 git add .
-git commit -m "Initial release: proc-guard v1.0.1"
+git commit -m "Initial release: proc-guard v1.0.2"
 git branch -M main
 git remote add origin git@github.com:YOUR_USER/proc-guard.git
 git push -u origin main
@@ -48,8 +48,8 @@ The included CI workflow runs Python and Bash syntax checks, ShellCheck, configu
 After the initial push and CI passes:
 
 ```bash
-git tag -a v1.0.1 -m "proc-guard v1.0.1"
-git push origin v1.0.1
+git tag -a v1.0.2 -m "proc-guard v1.0.2"
+git push origin v1.0.2
 ```
 
-Then create a GitHub Release for `v1.0.1` and summarize the entries in `CHANGELOG.md`.
+Then create a GitHub Release for `v1.0.2` and summarize the entries in `CHANGELOG.md`.

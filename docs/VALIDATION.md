@@ -1,10 +1,10 @@
-# Release validation: 1.0.1
+# Release validation: 1.0.2
 
 The following were run against the revised repository in an isolated Debian 13 Linux environment with Python 3.13:
 
 - `make check`: Python compilation, all Bash script syntax checks, and packaged configuration validation passed.
-- `make test`: all 21 regression tests passed. These cover invalid and missing configuration, decimal parsing, unsafe ownership/modes, symlinks/FIFOs, non-execution of config, critical process/cgroup protection, CPU calculation, precise pressure boundaries, emergency selection and priority, independent cooldowns, PSS/RSS selection, strike reset, Docker timeouts, dry-run, identity mismatch, and actual pidfd SIGTERM, SIGKILL, escalation, and exemption rechecks on test-owned children.
-- `scripts/smoke-test.sh`: passed; detected the generated CPU burner and logged a dry-run action. The monitor did not signal the CPU burner.
+- `make test`: all 26 regression tests passed. These cover invalid and missing configuration, decimal parsing, unsafe ownership/modes, symlinks/FIFOs, non-execution of config, critical process/cgroup protection, CPU calculation, precise pressure boundaries, emergency selection and priority, independent cooldowns, PSS/RSS selection, strike reset, Docker timeouts, dry-run, identity mismatch, and actual pidfd SIGTERM, SIGKILL, escalation, and exemption rechecks on test-owned children, plus legacy config defaults, independent report ranking/flags, excluded processes, missing CPU baselines, report cadence and disabled reporting.
+- `scripts/smoke-test.sh`: passed; generated CPU and RAM resource reports, detected the generated CPU burner and logged a dry-run action. The monitor did not signal the CPU burner.
 - `systemd-analyze verify`: passed with a temporary unit pointing at the repository executable (no installation or service start).
 
 ## Validation limitations

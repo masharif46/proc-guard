@@ -54,12 +54,21 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_invalid_values(self):
         for text in ("not shell syntax\n", "MEM_LIMIT_PCT=101\n", "MEM_LIMIT_PCT=999999999999999999\n",
-                     "SAMPLE_INTERVAL=0\n", "DRY_RUN=yes\n", "ACTION=stop\n", "EMERGENCY_ACTION=stop\n",
+                     "SAMPLE_INTERVAL=0\n", "REPORT_TOP_N=0\n", "REPORT_TOP_N=51\n",
+                     "REPORT_INTERVAL_SECONDS=-1\n", "DRY_RUN=yes\n", "ACTION=stop\n", "EMERGENCY_ACTION=stop\n",
                      "CPU_LIMIT_PCT=1\nCPU_LIMIT_PCT=2\n", "UNKNOWN=1\n", "EXEMPT_COMM_REGEX='['\n",
                      "EXEMPT_COMM_REGEX='[[:digit:]]'\n", "DRY_RUN='true\n", "EMERGENCY_FALLBACK_RSS_MB=512\n"):
             with self.subTest(text=text):
                 self.write(text)
                 self.assertNotEqual(self.cli().returncode, 0)
+
+    def test_legacy_config_defaults_to_reporting(self):
+        self.write("DRY_RUN=true\n")
+        c = pg.load_config(self.path)
+        self.assertEqual(c["REPORT_INTERVAL_SECONDS"], 60)
+        self.assertEqual(c["REPORT_TOP_N"], 5)
+        self.assertEqual(c["REPORT_CPU_PCT"], 80)
+        self.assertEqual(c["REPORT_RSS_MB"], 1024)
 
     def test_never_executes_config(self):
         marker = Path(self.temp.name) / "executed"
@@ -168,6 +177,67 @@ class PolicyTests(unittest.TestCase):
         with patch.object(pg.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 2)) as run:
             self.assertEqual(pg.container_info(p), "container:aaaaaaaaaaaa")
             self.assertEqual(run.call_args.kwargs["timeout"], 2)
+
+
+class ReportingTests(unittest.TestCase):
+    def test_independent_ranking_and_protected_process(self):
+        guard = pg.Guard(dict(pg.DEFAULTS, REPORT_TOP_N=2, EXEMPT_COMM_REGEX="^database$"))
+        cpu = process(pid=500001, comm="cpuworker", rss_kb=100 * 1024)
+        ram = process(pid=500002, comm="database", rss_kb=2048 * 1024)
+        new = process(pid=500003, comm="newworker", rss_kb=1536 * 1024)
+        guard.sample([cpu, ram], 20_000_000, 18_000_000)
+        cpu2 = dataclasses.replace(cpu, ticks=cpu.ticks + pg.CLK_TCK, timestamp_ns=2_000_000_000)
+        ram2 = dataclasses.replace(ram, timestamp_ns=2_000_000_000)
+        with self.assertLogs(pg.LOG, level="INFO") as logs, patch.object(guard, "take_action") as action:
+            guard.sample([cpu2, ram2, new], 20_000_000, 18_000_000)
+        action.assert_not_called()
+        summary, *rows = logs.output
+        self.assertIn("high_cpu_count=1 high_ram_count=2", summary)
+        self.assertIn("TOP CPU rank=1 pid=500001", rows[0])
+        self.assertIn("high_cpu=true high_ram=false", rows[0])
+        self.assertIn("TOP RAM rank=1 pid=500002", rows[2])
+        self.assertIn("high_cpu=false high_ram=true action_excluded=true", rows[2])
+        self.assertIn("TOP RAM rank=2 pid=500003", rows[3])
+        self.assertIn("cpu=n/a", rows[3])
+        self.assertIn("high_cpu=unknown high_ram=true", rows[3])
+        self.assertEqual(len(rows), 4)
+
+    def test_report_interval_and_baseline(self):
+        guard = pg.Guard(dict(pg.DEFAULTS, REPORT_INTERVAL_SECONDS=60))
+        p = process()
+        with patch.object(guard, "resource_report") as report, patch.object(pg.time, "monotonic", return_value=10) as clock:
+            guard.sample([p], 20_000_000, 18_000_000)
+            report.assert_not_called()
+            clock.return_value = 15
+            guard.sample([dataclasses.replace(p, timestamp_ns=2_000_000_000)], 20_000_000, 18_000_000)
+            self.assertEqual(report.call_count, 1)
+            clock.return_value = 74
+            guard.sample([dataclasses.replace(p, timestamp_ns=3_000_000_000)], 20_000_000, 18_000_000)
+            self.assertEqual(report.call_count, 1)
+            clock.return_value = 75
+            guard.sample([dataclasses.replace(p, timestamp_ns=4_000_000_000)], 20_000_000, 18_000_000)
+            self.assertEqual(report.call_count, 2)
+
+    def test_reporting_disabled(self):
+        guard = pg.Guard(dict(pg.DEFAULTS, REPORT_INTERVAL_SECONDS=0))
+        with patch.object(guard, "resource_report") as report:
+            for _ in range(2):
+                guard.sample([process()], 20_000_000, 18_000_000)
+        report.assert_not_called()
+        self.assertIsNone(guard.report_previous)
+
+    def test_report_flags_disabled_and_pid_reuse(self):
+        guard = pg.Guard(dict(pg.DEFAULTS, REPORT_CPU_PCT=0, REPORT_RSS_MB=0))
+        p = process()
+        guard.sample([p], 20_000_000, 18_000_000)
+        new = dataclasses.replace(p, start=p.start + 1, timestamp_ns=2_000_000_000)
+        with self.assertLogs(pg.LOG, level="INFO") as logs:
+            guard.sample([new], 20_000_000, 18_000_000)
+        self.assertIn("cpu_measured=0", logs.output[0])
+        self.assertIn("high_cpu_count=0 high_ram_count=0", logs.output[0])
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("cpu=n/a", logs.output[1])
+        self.assertIn("high_cpu=disabled high_ram=disabled", logs.output[1])
 
 
 class SignalTests(unittest.TestCase):

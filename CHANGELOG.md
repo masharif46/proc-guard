@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.0.2 - 2026-12-07
+
+### Added
+
+- Periodic independent CPU and RAM rankings, including readable action-excluded processes, with host memory availability and separate high-usage counts and flags.
+- Configurable report cadence, top-list length, CPU threshold and RSS threshold. Existing configs get the defaults without replacement.
+- Added reporting regression tests and report checks to the isolated smoke test.
+
+### Compatibility
+
+- Normal and emergency termination thresholds, exclusions, cooldowns and PID safety rules are unchanged. Reporting is observational only; dry-run remains the packaged default.
+
 ## 1.0.1 - 2026-12-07
 
 ### Fixed and hardened

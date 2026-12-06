@@ -50,7 +50,7 @@ sudo systemd-analyze verify /etc/systemd/system/proc-guard.service
 
 ## `/var/log/proc-guard.log` does not exist
 
-The script creates the log on its first successful `log_msg` call. The engine opens the log securely, rejecting unsafe files.
+The engine creates the log on its first successful log record. The engine opens the log securely, rejecting unsafe files.
 
 If the file is still missing, test the script in the foreground and inspect the startup error:
 
@@ -127,3 +127,7 @@ Check the emergency RSS threshold, independent age limit and target/exemption ru
 ## Real actions refused because pidfd is unavailable
 
 Keep `DRY_RUN=true` until using a supported Linux kernel and Python runtime. No numeric PID fallback is provided.
+
+## The service is running but resource reports are missing
+
+Check `sudo proc-guard --version` (1.0.2 or newer), confirm `REPORT_INTERVAL_SECONDS` is not zero, and restart after configuration changes. Reports start after two successful scans. The normal action thresholds and exemptions do not suppress the independent rankings. Check for sampling errors and file logging errors using `sudo journalctl -u proc-guard.service -n 50 --no-pager`.

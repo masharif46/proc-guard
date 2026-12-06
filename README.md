@@ -13,6 +13,8 @@ It was designed for servers where the offender is not known in advance. A worklo
 1. **Normal CPU + RAM rule** - a process must exceed both the configured CPU and memory thresholds for several consecutive samples.
 2. **Emergency low-memory rule** - when the whole machine is close to running out of available RAM, CPU no longer matters; the largest eligible memory consumer by PSS when available, otherwise RSS can be acted on.
 
+Independent resource reporting ranks CPU and RAM consumers separately, even when no protection rule is triggered. It includes readable processes excluded from termination.
+
 Additional protections include:
 
 - consecutive-sample checks to ignore short spikes;
@@ -38,6 +40,12 @@ RSS_LIMIT_MB=0
 SAMPLE_INTERVAL=5
 CONSECUTIVE_LIMIT=4
 MIN_AGE_SECONDS=60
+
+REPORT_INTERVAL_SECONDS=60
+REPORT_TOP_N=5
+REPORT_CPU_PCT=80
+REPORT_RSS_MB=1024
+
 ACTION="terminate"
 GRACE_SECONDS=5
 
@@ -153,7 +161,7 @@ sudo /usr/local/sbin/proc-guard
 A successful startup prints a line similar to:
 
 ```text
-2026-12-07 12:00:00 [INFO] Started version=1.0.1 cpu_limit=150% mem_limit=15% ... dry_run=true
+2026-12-07 12:00:00 [INFO] Started version=1.0.2 cpu_limit=150% mem_limit=15% ... dry_run=true
 ```
 
 In another terminal:
@@ -176,10 +184,11 @@ The repository contains an isolated dry-run test. It does **not** modify `/etc/p
 Expected result:
 
 ```text
+PASS: independent CPU and RAM resource reports generated.
 PASS: proc-guard detected PID ... and reached the DRY-RUN action path.
 ```
 
-The test temporarily runs a `yes` process, uses an isolated temporary config/log/lock, and verifies that the guard reaches the `DRY-RUN reason=cpu+ram` path.
+The test temporarily runs a `yes` process, uses an isolated temporary config/log/lock, and verifies that the guard generates resource reports and reaches the `DRY-RUN reason=cpu+ram` path.
 
 Run `make test` for the configuration and policy regression suite, including real pidfd actions against explicitly created test children. No full-host real-action mode is used in tests.
 
@@ -206,6 +215,27 @@ When satisfied, enable it at boot:
 ```bash
 sudo systemctl enable proc-guard.service
 ```
+
+## Automatic CPU and RAM reports (1.0.2+)
+
+By default, the first report appears after a CPU baseline has been collected (two successful scans), then approximately every 60 seconds. Each report includes host available memory, counts of readable processes meeting independent reporting thresholds, and up to five processes ranked by sampled CPU and five by resident RAM. CPU usage uses the most recent sample interval, not a lifetime average. RAM is RSS, which can include shared memory. Processes without a valid CPU baseline can still appear in the RAM list with `cpu=n/a`. Unreadable processes and kernel threads are omitted. A process may appear in both lists.
+
+```bash
+sudo tail -f /var/log/proc-guard.log | grep --line-buffered -E 'RESOURCE SUMMARY|TOP CPU|TOP RAM'
+```
+
+The default reporting flags are CPU >= 80% of one logical core and RSS >= 1024 MiB. `high_cpu` and `high_ram` are independent; `action_excluded=true` means the process is outside the current action scope or exempt at that sample. The flags and rankings do not trigger signals, and do not change either protection rule. The report counts include all readable matching processes, even when only the top N are printed. Set `REPORT_TOP_N` up to 50 to expand the lists.
+
+Existing 1.0.1 configurations automatically receive the new defaults after installation and restart; the installer preserves the file. To customize, add or edit these keys once in `/etc/proc-guard.conf`, validate, and restart the service:
+
+```ini
+REPORT_INTERVAL_SECONDS=60
+REPORT_TOP_N=5
+REPORT_CPU_PCT=80
+REPORT_RSS_MB=1024
+```
+
+Set `REPORT_INTERVAL_SECONDS=0` to disable reports; set either reporting threshold to zero to disable just that flag. To retain monitoring without signals, keep `DRY_RUN=true`.
 
 ## Dry-run logs
 

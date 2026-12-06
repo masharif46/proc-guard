@@ -1,4 +1,4 @@
-# Configuration reference (1.0.1)
+# Configuration reference (1.0.2)
 
 Default path: `/etc/proc-guard.conf`. Validate without monitoring:
 
@@ -27,6 +27,17 @@ One literal `KEY=value` per line. Blank lines and `#` comments are accepted; val
 | `GRACE_SECONDS` | 5 | SIGTERM grace period. 0 means immediate revalidation and escalation if still alive. |
 
 Both CPU and the memory condition must be high. CPU uses tick deltas divided by actual elapsed monotonic time. Missed process samples and identity changes reset the normal strike count. The first observation provides a baseline. One action at most is taken per scan. If several normal candidates qualify, higher CPU usage is preferred, then RSS.
+
+## Independent resource reporting
+
+| Setting | Default | Meaning |
+|---|---:|---|
+| `REPORT_INTERVAL_SECONDS` | 60 | Minimum seconds between periodic reports, 0 disables reporting. First report follows the initial CPU baseline. |
+| `REPORT_TOP_N` | 5 | Maximum entries per CPU ranking and RSS ranking (1–50). |
+| `REPORT_CPU_PCT` | 80 | Independent CPU reporting flag threshold, 0 disables the flag. |
+| `REPORT_RSS_MB` | 1024 | Independent RSS reporting flag threshold in MiB, 0 disables the flag. |
+
+Reports include readable process snapshots regardless of exemptions, target scope, minimum age and termination thresholds. CPU rankings use measured CPU deltas from consecutive samples; RAM rankings use RSS. Missing or invalid CPU baselines are shown as `n/a` in RAM entries and excluded from CPU rankings. Report thresholds mark rows independently and contribute to summary counts; they never affect actions. Only the top N rows are logged per ranking, not every process meeting a reporting threshold. `action_excluded` describes action scope at the sampled instant; it is not a promise of future eligibility. Excluded processes are still reported. The interval is checked on scan boundaries, so reporting is not an exact wall-clock schedule. Existing configs without these settings use the new defaults.
 
 ## Emergency memory rule
 

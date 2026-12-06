@@ -30,6 +30,10 @@ CPU_LIMIT_PCT=50
 MEM_LIMIT_PCT=0
 RSS_LIMIT_MB=0
 SAMPLE_INTERVAL=2
+REPORT_INTERVAL_SECONDS=2
+REPORT_TOP_N=5
+REPORT_CPU_PCT=50
+REPORT_RSS_MB=1024
 CONSECUTIVE_LIMIT=2
 MIN_AGE_SECONDS=0
 ACTION="terminate"
@@ -67,6 +71,13 @@ for (( attempt=0; attempt<20; attempt++ )); do
 done
 
 if grep -Eq "DRY-RUN reason=cpu\+ram .*pid=${TEST_PID} .*comm=yes" "$TMP_DIR/proc-guard.log"; then
+    if ! grep -q 'RESOURCE SUMMARY' "$TMP_DIR/proc-guard.log" ||
+       ! grep -q 'TOP CPU rank=1' "$TMP_DIR/proc-guard.log" ||
+       ! grep -q 'TOP RAM rank=1' "$TMP_DIR/proc-guard.log"; then
+        echo "FAIL: expected resource reports were not found." >&2
+        exit 1
+    fi
+    echo "PASS: independent CPU and RAM resource reports generated."
     echo "PASS: proc-guard detected PID $TEST_PID and reached the DRY-RUN action path."
     grep "pid=${TEST_PID}" "$TMP_DIR/proc-guard.log" || true
     exit 0
